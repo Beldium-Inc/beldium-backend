@@ -129,6 +129,9 @@ class Transaction(TimeStampedModel):
     seller_organisation = models.ForeignKey(
         "organisations.Organisation", on_delete=models.PROTECT, related_name="transactions_as_seller"
     )
+    compliance_partners = models.ManyToManyField(
+        "organisations.Organisation", blank=True, related_name="transactions_as_compliance_partner"
+    )
     mineral = models.CharField(max_length=120)
     grade_spec = models.CharField(max_length=255, blank=True)
     committed_tonnes = models.DecimalField(max_digits=15, decimal_places=2, validators=[MinValueValidator(0)])
@@ -237,6 +240,8 @@ class Transaction(TimeStampedModel):
     @db_transaction.atomic
     def advance_stage(self, stage, *, actor=None, note="", occurred_at=None):
         """Move to ``stage`` and log it, refusing to go backwards."""
+        from ecosystem.evidence_export import actor_role_for_transaction
+
         locked = type(self).objects.select_for_update().get(pk=self.pk)
         if stage_index(stage) < stage_index(locked.stage):
             raise ValueError(f"Cannot move transaction backwards from {locked.stage} to {stage}")
@@ -253,6 +258,7 @@ class Transaction(TimeStampedModel):
             transaction=self,
             stage=stage,
             actor=actor if actor and actor.is_authenticated else None,
+            actor_role=actor_role_for_transaction(actor, self) if actor and actor.is_authenticated else "",
             note=note,
             occurred_at=occurred_at or timezone.now(),
         )
@@ -265,6 +271,7 @@ class TransactionStageEvent(TimeStampedModel):
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )
+    actor_role = models.CharField(max_length=40, blank=True)
     note = models.CharField(max_length=500, blank=True)
 
     class Meta:

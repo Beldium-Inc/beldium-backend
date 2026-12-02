@@ -1,4 +1,11 @@
+import csv
+import json
+from datetime import date
+
 from django.db.models import Q, Sum
+from django.http import HttpResponse
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework import viewsets
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -16,7 +23,9 @@ from ecosystem.models import (
     TransactionStageEvent,
     stage_index,
 )
+from ecosystem.evidence_export import build_evidence, can_export, verified_compliance_partner_ids
 from ecosystem.permissions import IsEcosystemParticipant, visible_organisation_filter
+from accounts.audit import record_account_event
 from ecosystem.serializers import (
     CommitmentSerializer,
     LogisticsMoveSerializer,
@@ -46,6 +55,22 @@ def _transaction_queryset(user):
     return qs.filter(_org_filter(user) | Q(mine_site__organisation_id__in=org_ids))
 
 
+def _evidence_csv_rows(evidence):
+    def safe(value):
+        value = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+        text = "" if value is None else str(value)
+        return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+    for section, items in evidence.items():
+        if isinstance(items, dict):
+            for field, value in items.items():
+                yield section, field, safe(value)
+        elif isinstance(items, list):
+            for index, item in enumerate(items, 1):
+                for field, value in item.items():
+                    yield f"{section}_{index}", field, safe(value)
+
+
 class RfqViewSet(viewsets.ModelViewSet):
     serializer_class = RfqSerializer
     permission_classes = [IsAuthenticated, IsEcosystemParticipant]
@@ -62,7 +87,73 @@ class TransactionViewSet(viewsets.ModelViewSet):
         return TransactionListSerializer if self.action == "list" else TransactionSerializer
 
     def get_queryset(self):
+        if self.action in {"evidence_export", "evidence_export_range"} and can_export(self.request.user):
+            qs = Transaction.objects.select_related("rfq", "mine_site", "finance_invoice")
+            if self.request.user.is_staff or self.request.user.is_superuser:
+                return qs
+            return qs.filter(compliance_partners__id__in=verified_compliance_partner_ids(self.request.user)).distinct()
         return _transaction_queryset(self.request.user)
+
+    @action(detail=True, methods=["get"], url_path="evidence-export")
+    def evidence_export(self, request, pk=None):
+        if not can_export(request.user):
+            raise PermissionDenied("Only Beldium staff and verified compliance partners may export evidence.")
+        transaction = self.get_object()
+        if not can_export(request.user, transaction):
+            raise PermissionDenied("Your firm is not linked to this transaction.")
+        export_format = request.query_params.get("file_format", "json").lower()
+        if export_format not in {"json", "csv"}:
+            return Response({"detail": "Format must be json or csv."}, status=400)
+        evidence = build_evidence(transaction)
+        if export_format == "json":
+            response = HttpResponse(json.dumps(evidence, ensure_ascii=False), content_type="application/json")
+        else:
+            response = HttpResponse(content_type="text/csv")
+            writer = csv.writer(response)
+            writer.writerow(["section", "field", "value"])
+            writer.writerows(_evidence_csv_rows(evidence))
+        response["Content-Disposition"] = f'attachment; filename="{transaction.reference}-evidence.{export_format}"'
+        record_account_event(request, "ecosystem.transaction_evidence_exported",
+                             transaction_id=str(transaction.id), format=export_format)
+        return response
+
+    @action(detail=False, methods=["get"], url_path="evidence-export-range")
+    def evidence_export_range(self, request):
+        if not can_export(request.user):
+            raise PermissionDenied("Only Beldium staff and verified compliance partners may export evidence.")
+        try:
+            start_raw = request.query_params["start_date"]
+            end_raw = request.query_params["end_date"]
+            start_date = date.fromisoformat(start_raw)
+            end_date = date.fromisoformat(end_raw)
+            if start_raw != start_date.isoformat() or end_raw != end_date.isoformat():
+                raise ValueError("Dates must use YYYY-MM-DD")
+        except (KeyError, ValueError):
+            return Response({"detail": "start_date and end_date must be YYYY-MM-DD."}, status=400)
+        if end_date < start_date:
+            return Response({"detail": "end_date must be on or after start_date."}, status=400)
+        if (end_date - start_date).days >= 92:
+            return Response({"detail": "Date range cannot exceed 92 calendar days."}, status=400)
+        transactions = self.get_queryset().filter(
+            created_at__date__range=(start_date, end_date)
+        ).order_by("created_at", "id")
+        response = HttpResponse(content_type="text/csv")
+        writer = csv.writer(response)
+        writer.writerow(["transaction_reference", "section", "field", "value"])
+        count = 0
+        for transaction in transactions.iterator():
+            count += 1
+            for section, field, value in _evidence_csv_rows(build_evidence(transaction)):
+                writer.writerow([transaction.reference, section, field, value])
+        response["Content-Disposition"] = (
+            f'attachment; filename="transaction-evidence-{start_date}-{end_date}.csv"'
+        )
+        record_account_event(
+            request, "ecosystem.transaction_evidence_range_exported",
+            start_date=start_date.isoformat(), end_date=end_date.isoformat(),
+            transaction_count=count, format="csv",
+        )
+        return response
 
 
 class TransactionAdvanceStageView(APIView):
