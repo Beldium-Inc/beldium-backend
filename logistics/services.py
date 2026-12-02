@@ -20,15 +20,112 @@ def audit(request, company, event, **metadata):
     record_account_event(request, 'logistics.' + event, company_id=str(company.pk), organisation_id=str(company.organisation_id), **metadata)
 
 
-def notify(company, title, body):
-    recipients = User.objects.filter(is_active=True).filter(
-        Q(is_staff=True) |
-        Q(organisation_memberships__organisation=company.organisation, organisation_memberships__is_active=True) |
-        Q(logisticsaccessgrant__company=company, logisticsaccessgrant__is_active=True) |
-        # The desk reviewer who claimed it holds no grant, but is the one waiting.
-        Q(logistics_reviews__company=company)
-    ).distinct()
-    m.Notification.objects.bulk_create([m.Notification(company=company, recipient=user, title=title, body=body) for user in recipients])
+def desk_users():
+    """Active members of every verified compliance partner working logistics.
+
+    The same audience ``organisations.access`` lets onto the logistics desk, so
+    an application nobody has claimed yet still reaches someone who can claim
+    it. Without this, in-app alerts only reached people already tied to the
+    company, which before a claim is nobody on the desk.
+    """
+    from organisations import access
+    from organisations.models import Organisation, OrganisationType
+
+    partners = Organisation.objects.filter(
+        organisation_type__in=[OrganisationType.COMPLIANCE_PARTNER, OrganisationType.INSPECTION_BODY],
+        verification_status='verified',
+    ).select_related('compliance_application').prefetch_related('sector_grants')
+    allowed = [org.pk for org in partners if access.sector_allowed(org, 'logistics')]
+    return User.objects.filter(
+        is_active=True,
+        organisation_memberships__organisation_id__in=allowed,
+        organisation_memberships__is_active=True,
+    )
+
+
+COMPANY = 'company'
+REVIEWERS = 'reviewers'
+DESK = 'desk'
+
+
+def notify(company, title, body, *, to=(COMPANY, REVIEWERS), exclude=None):
+    """Create an in-app notification for each person in the chosen audiences.
+
+    ``company`` is the company's own members; ``reviewers`` is staff, holders
+    of a grant on the company and the reviewer who claimed it; ``desk`` adds
+    every verified logistics compliance partner, for events that have to reach
+    the desk before anyone has claimed the application. ``exclude`` is the
+    person who did the thing, who does not need telling.
+    """
+    query = Q(pk__in=[])
+    if COMPANY in to:
+        query |= Q(organisation_memberships__organisation=company.organisation, organisation_memberships__is_active=True)
+    if REVIEWERS in to or DESK in to:
+        query |= (
+            Q(is_staff=True) |
+            Q(logisticsaccessgrant__company=company, logisticsaccessgrant__is_active=True) |
+            # The desk reviewer who claimed it holds no grant, but is the one waiting.
+            Q(logistics_reviews__company=company)
+        )
+    ids = set(User.objects.filter(is_active=True).filter(query).values_list('pk', flat=True))
+    if DESK in to:
+        ids |= set(desk_users().values_list('pk', flat=True))
+    if exclude is not None:
+        ids.discard(exclude.pk)
+    m.Notification.objects.bulk_create([m.Notification(company=company, recipient_id=pk, title=title, body=body) for pk in ids])
+
+
+def review_audience(application):
+    """Who hears about partner activity: the claimed reviewer, or the whole desk while unclaimed."""
+    return (REVIEWERS,) if application.reviewer_id else (REVIEWERS, DESK)
+
+
+DECISION_LABELS = {
+    'approved': 'Approved',
+    'conditionally_approved': 'Conditionally approved',
+    'rejected': 'Not approved',
+}
+
+
+def request_body(item):
+    """An information request in words the partner can act on: what, and by when."""
+    lines = [item.message.strip() or item.reason]
+    if item.items:
+        lines.append('Documents requested: ' + '; '.join(item.items) + '.')
+    if item.due_date:
+        due = item.due_date.strftime('%d %b %Y') if hasattr(item.due_date, 'strftime') else item.due_date
+        lines.append(f'Due {due}.')
+    return '\n'.join(lines)
+
+
+def sync_organisation_status(application, actor):
+    """Carry a logistics decision onto the company's organisation record.
+
+    A haulage company is vetted on the logistics desk, not on the partner
+    vetting desk, so without this its organisation kept saying "under review"
+    after the desk approved it, and every screen that reads the organisation
+    (onboarding status, timeline) disagreed with the logistics workspace.
+    Only a logistics company is touched: its type grants no desk power, so
+    marking it verified opens nothing beyond its own workspace.
+    """
+    from organisations.models import OrganisationType
+
+    organisation = application.company.organisation
+    if organisation is None or organisation.organisation_type != OrganisationType.LOGISTICS_COMPANY:
+        return
+    if application.status in {'approved', 'conditionally_approved'}:
+        organisation.verification_status = 'verified'
+        organisation.verified_at, organisation.verified_by = timezone.now(), actor
+        organisation.rejection_reason = ''
+    elif application.status == 'rejected' and organisation.verification_status == 'verified':
+        # A logistics rejection can be fixed and resubmitted, so the
+        # organisation is not marked rejected (that would also disable its join
+        # code); it just stops claiming to be verified.
+        organisation.verification_status = 'under_review'
+        organisation.rejection_reason = application.rationale
+    else:
+        return
+    organisation.save(update_fields=['verification_status', 'verified_at', 'verified_by', 'rejection_reason', 'updated_at'])
 
 
 def assert_state(application, states):

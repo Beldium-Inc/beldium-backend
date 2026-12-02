@@ -45,7 +45,9 @@ def desk_recipients(sector):
     just because a partner left the organisation email blank.
     """
     partners = Organisation.objects.filter(
-        organisation_type=OrganisationType.COMPLIANCE_PARTNER, verification_status="verified",
+        # Inspection bodies work the desk too (organisations.access), so they hear the same alerts.
+        organisation_type__in=[OrganisationType.COMPLIANCE_PARTNER, OrganisationType.INSPECTION_BODY],
+        verification_status="verified",
     ).select_related("compliance_application").prefetch_related("sector_grants")
 
     addresses = []
