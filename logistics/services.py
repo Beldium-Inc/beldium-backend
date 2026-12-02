@@ -10,7 +10,7 @@ from compliance.logistics_documents import (
     LOGISTICS_DOCUMENT_CONDITIONS, LOGISTICS_DOCUMENT_DOMAINS, LOGISTICS_DOCUMENT_TITLES, LOGISTICS_DOCUMENTS,
     LOGISTICS_REQUIRED_DOCUMENT_TYPES,
 )
-from logistics import metadata, models as m
+from logistics import metadata, mineral, models as m
 
 EDITABLE = {'draft', 'awaiting_information', 'rejected'}
 REVIEWABLE = {'under_review', 'awaiting_information', 'conditionally_approved'}
@@ -192,14 +192,33 @@ def supersede_for_condition(application, data, condition):
 
 
 def is_mineral_company(company):
-    return any('mineral' in service.lower() for service in company.services)
+    return mineral.services_mention_minerals(company)
+
+
+def set_mineral_applicability(application, data=None):
+    """Make the mineral domain applicable exactly when minerals are required.
+
+    A change of applicability throws away any verdict the domain held: a
+    "passed" recorded while it was not applicable says nothing about a
+    declaration the reviewer has not seen, so it goes back to pending.
+    """
+    section = application.sections.filter(key=m.Domain.MINERAL).first()
+    if section is None:
+        return
+    applicable = mineral.mineral_required(application, section.data if data is None else data)
+    if section.applicable == applicable:
+        return
+    section.applicable = applicable
+    section.status, section.score = 'pending', 0
+    section.reviewed_by, section.reviewed_at, section.review_notes = None, None, ''
+    section.save(update_fields=['applicable', 'status', 'score', 'reviewed_by', 'reviewed_at', 'review_notes', 'updated_at'])
 
 
 def sync_mineral_section(company):
     """Keep the mineral domain in step with the declared services while the applicant can still edit."""
     application = m.LogisticsApplication.objects.filter(company=company, status__in=EDITABLE).first()
     if application:
-        application.sections.filter(key=m.Domain.MINERAL).update(applicable=is_mineral_company(company))
+        set_mineral_applicability(application)
 
 
 def initialise(application):
@@ -303,6 +322,12 @@ def require_approval(application, conditional=False):
     allowed = {'passed', 'attention'} if conditional else {'passed'}
     if application.sections.filter(applicable=True).exclude(status__in=allowed).exists():
         raise ConflictError('Complete the required domain sign-offs.', code='domains_not_cleared')
+    # A verdict with nothing behind it (recorded while the domain was not
+    # applicable, or before the applicant supplied it) is not a pass.
+    empty = [s.key for s in application.sections.filter(applicable=True, status='passed') if not s.data]
+    if empty:
+        raise ConflictError('A passed domain has no applicant details behind it; review it again.',
+                            code='domain_data_missing', details={'domains': empty})
     if not conditional and application.conditions.filter(cleared_at__isnull=True).exists():
         raise ConflictError('Clear all approval conditions first.', code='conditions_not_cleared')
     if not conditional and application.company.restrictions.filter(resolved_at__isnull=True).exists():

@@ -24,7 +24,7 @@ from organisations.rights import build_me
 from organisations.models import OrganisationMembership
 from common.exceptions import ConflictError
 from compliance.logistics_documents import LOGISTICS_DOCUMENT_TITLES, LOGISTICS_EVIDENCE_DOMAINS
-from logistics import models as m, serializers as s, services
+from logistics import mineral, models as m, serializers as s, services
 from logistics.permissions import company_ids, can_review, can_edit, can_see_driver_details, assert_editor, assert_reviewer, is_desk, EDIT_ROLES, SECTOR
 
 
@@ -199,10 +199,15 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         section = get_object_or_404(application.sections, key=key)
         payload = s.SectionInputSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
+        if key == m.Domain.MINERAL:
+            mineral.validate_declaration(application, payload.validated_data['data'])
         section.data = payload.validated_data['data']
         section.status, section.score = 'pending', 0
         section.reviewed_by, section.reviewed_at = None, None
         section.save()
+        if key == m.Domain.MINERAL:
+            services.set_mineral_applicability(application, section.data)
+            section.refresh_from_db()
         services.audit(request, application.company, 'section_updated', application_id=str(application.pk), domain=key)
         return Response(s.DomainSerializer(section).data)
 
@@ -269,8 +274,12 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         data = payload.validated_data
         if not data['applicable'] and key != 'mineral':
             raise ConflictError('The baseline policy requires this domain.', code='required_domain')
-        if not data['applicable'] and any('mineral' in x.lower() for x in application.company.services):
-            raise ConflictError('Mineral transport is required for the declared services.', code='required_domain')
+        if key == m.Domain.MINERAL and not data['applicable'] and mineral.mineral_required(application, section.data):
+            # Not applicable needs the operator's own "no", never a missing answer.
+            raise ConflictError('The operator declared mineral haulage, so this domain applies.', code='required_domain')
+        if key == m.Domain.MINERAL and data['applicable'] and mineral.declaration(section.data) is False:
+            raise ConflictError('The operator declared that it does not transport minerals; record this domain as not applicable.',
+                                code='mineral_declared_no')
         if data['status'] == 'passed' and data['applicable']:
             documents = application.documents.filter(domain=key, is_current=True)
             needs_evidence = key in LOGISTICS_EVIDENCE_DOMAINS and not documents.exists()
