@@ -1,5 +1,8 @@
-"""Structured transaction evidence for authorised compliance and admin users."""
-from organisations.access import is_operator, is_regulator
+"""Structured transaction evidence for Beldium staff and vetted partners."""
+from django.db.models import Q
+
+from accounts.models import AccountAuditEvent
+from finance.models import Invoice
 from organisations.models import OrganisationMembership
 
 
@@ -9,30 +12,51 @@ EXPORT_ROLES = {
 }
 
 
-def can_export(user, transaction):
+def can_export(user):
     if not user.is_authenticated or not user.is_active:
         return False
     if user.is_staff or user.is_superuser:
         return True
-    if is_regulator(user):
-        return False
-    if is_operator(user) and OrganisationMembership.objects.filter(
-        user=user, is_active=True, role__in=EXPORT_ROLES,
-        organisation__organisation_type__in=("compliance_partner", "inspection_body"),
-        organisation__verification_status="verified",
-    ).exists():
-        return True
-    organisation_ids = {
-        transaction.buyer_organisation_id,
-        transaction.seller_organisation_id,
-        transaction.mine_site.organisation_id,
-    }
     return OrganisationMembership.objects.filter(
-        user=user,
-        organisation_id__in=organisation_ids,
-        is_active=True,
-        role__in=EXPORT_ROLES,
+        user=user, is_active=True, role__in=EXPORT_ROLES,
+        organisation__organisation_type="compliance_partner",
+        organisation__verification_status="verified",
     ).exists()
+
+
+def actor_role_for_transaction(user, transaction):
+    if user is None:
+        return ""
+    if user.is_staff or user.is_superuser:
+        return "beldium_staff"
+    organisation_ids = [transaction.seller_organisation_id, transaction.buyer_organisation_id]
+    if transaction.mine_site.organisation_id:
+        organisation_ids.append(transaction.mine_site.organisation_id)
+    membership = OrganisationMembership.objects.filter(
+        user=user, is_active=True, organisation_id__in=organisation_ids,
+    ).first()
+    if membership:
+        return membership.role
+    membership = OrganisationMembership.objects.filter(
+        user=user, is_active=True, organisation__organisation_type="compliance_partner",
+        organisation__verification_status="verified",
+    ).first()
+    return membership.role if membership else ""
+
+
+def stage_event_data(event, transaction):
+    role = event.actor_role or actor_role_for_transaction(event.actor, transaction)
+    return {
+        "id": str(event.id), "stage": event.stage,
+        "occurred_at": event.occurred_at.isoformat(), "note": event.note,
+        "actor_id": str(event.actor_id) if event.actor_id else None,
+        "actor_email": event.actor.email if event.actor_id else None,
+        "actor_name": event.actor.full_name if event.actor_id else None,
+        "actor_role": role or None,
+        "actor_role_source": "at_event" if event.actor_role else (
+            "current_membership" if role else "not_recorded"
+        ),
+    }
 
 
 def build_evidence(transaction):
@@ -55,6 +79,39 @@ def build_evidence(transaction):
              "valid_until": cert.valid_until.isoformat() if cert.valid_until else None}
             for cert in transaction.quality_sample.certificates.all()
         ]
+    invoice = None
+    if transaction.finance_invoice_id:
+        invoice = transaction.finance_invoice
+    else:
+        invoice = Invoice.objects.filter(
+            transaction_reference=transaction.reference,
+            seller_organisation_id=transaction.seller_organisation_id,
+            buyer_organisation_id=transaction.buyer_organisation_id,
+        ).order_by("created_at", "id").first()
+    invoice_data = None
+    payments = []
+    if invoice:
+        invoice_data = {
+            "id": str(invoice.id), "reference": invoice.reference,
+            "amount": str(invoice.amount), "currency": invoice.currency,
+            "status": invoice.status,
+            "issued_at": invoice.issued_at.isoformat() if invoice.issued_at else None,
+            "due_at": invoice.due_at.isoformat() if invoice.due_at else None,
+            "paid_at": invoice.paid_at.isoformat() if invoice.paid_at else None,
+            "created_at": invoice.created_at.isoformat(),
+        }
+        payments = [
+            {"id": str(payment.id), "reference": payment.reference,
+             "amount": str(payment.amount), "currency": payment.currency,
+             "status": payment.status, "method": payment.method,
+             "received_at": payment.received_at.isoformat() if payment.received_at else None,
+             "created_at": payment.created_at.isoformat()}
+            for payment in invoice.payments.all().order_by("created_at", "id")
+        ]
+    audit_rows = AccountAuditEvent.objects.filter(
+        Q(metadata__transaction_id=str(transaction.id)) |
+        Q(metadata__transaction_reference=transaction.reference)
+    ).order_by("created_at", "id")
     return {
         "transaction": {
             "id": str(transaction.id),
@@ -95,11 +152,8 @@ def build_evidence(transaction):
             ),
             "created_at": transaction.created_at.isoformat(),
         },
-        "stage_events": [
-            {"id": str(event.id), "stage": event.stage,
-             "occurred_at": event.occurred_at.isoformat(), "note": event.note}
-            for event in transaction.stage_events.all().order_by("occurred_at", "id")
-        ],
+        "stage_events": [stage_event_data(event, transaction) for event in
+                         transaction.stage_events.select_related("actor").order_by("occurred_at", "id")],
         "linked_records": {
             "quality_sample_id": str(transaction.quality_sample_id) if transaction.quality_sample_id else None,
             "warehousing_lot_id": str(transaction.warehousing_lot_id) if transaction.warehousing_lot_id else None,
@@ -111,4 +165,14 @@ def build_evidence(transaction):
         },
         "document_references": documents,
         "certificate_references": certificates,
+        "invoice": invoice_data,
+        "payments": payments,
+        "audit_log": [
+            {"id": str(row.id), "event_type": row.event_type,
+             "actor_id": str(row.actor_id) if row.actor_id else None,
+             "actor_email": row.actor_email or None,
+             "actor_name": row.actor_name or None,
+             "created_at": row.created_at.isoformat(), "metadata": row.metadata}
+            for row in audit_rows
+        ],
     }

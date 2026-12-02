@@ -178,6 +178,8 @@ class Transaction(TimeStampedModel):
 
     def advance_stage(self, stage, *, actor=None, note="", occurred_at=None):
         """Move to ``stage`` and log it, refusing to go backwards."""
+        from ecosystem.evidence_export import actor_role_for_transaction
+
         if stage_index(stage) < stage_index(self.stage):
             raise ValueError(f"Cannot move transaction backwards from {self.stage} to {stage}")
         self.stage = stage
@@ -186,6 +188,7 @@ class Transaction(TimeStampedModel):
             transaction=self,
             stage=stage,
             actor=actor if actor and actor.is_authenticated else None,
+            actor_role=actor_role_for_transaction(actor, self) if actor and actor.is_authenticated else "",
             note=note,
             occurred_at=occurred_at or timezone.now(),
         )
@@ -198,6 +201,7 @@ class TransactionStageEvent(TimeStampedModel):
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )
+    actor_role = models.CharField(max_length=40, blank=True)
     note = models.CharField(max_length=500, blank=True)
 
     class Meta:
