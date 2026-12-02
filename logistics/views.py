@@ -45,6 +45,22 @@ def notify_desk_of_submission(application):
     )
 
 
+def notify_desk_of_company(company):
+    """Email the logistics desk that a haulage company registered."""
+    name = company.organisation.name if company.organisation_id else "A logistics operator"
+    return alert_desk(
+        "logistics",
+        f"New logistics company registered: {name}",
+        [
+            f"{name} registered as a logistics company on Beldium.",
+            f"Contact: {company.contact_name or 'Not given'} ({company.contact_email or 'no email'})",
+            "You will get another email when it submits its application.",
+        ],
+        link_label="Open the desk",
+        log_extra={"company_id": str(company.pk)},
+    )
+
+
 class AtomicViewSet(viewsets.GenericViewSet):
     permission_classes = [IsAuthenticated]
 
@@ -88,6 +104,16 @@ class CompanyViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
             raise PermissionDenied('You must administer this organisation to register its logistics company.')
         company = serializer.save()
         services.audit(self.request, company, 'company_created')
+        services.notify(
+            company, 'New logistics company registered',
+            f'{company.organisation.name} registered as a logistics company. Its application opens on the desk once it is submitted.',
+            to=(services.DESK,), exclude=self.request.user,
+        )
+        # Logistics Portal sign-ups already emailed the desk when they verified
+        # their address; a haulage company registered from the compliance app
+        # did not, so it is announced here instead.
+        if getattr(self.request.user, 'portal', '') != 'logistics':
+            transaction.on_commit(lambda: notify_desk_of_company(company))
 
     def perform_update(self, serializer):
         editable_company(self.request.user, serializer.instance)
@@ -222,7 +248,10 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.status, application.submitted_at = 'submitted', timezone.now()
         application.save(update_fields=['status', 'submitted_at', 'updated_at'])
         services.audit(request, application.company, 'application_submitted', application_id=str(application.pk))
-        services.notify(application.company, 'Application submitted', 'A logistics application is ready for review.')
+        services.notify(application.company, 'Application submitted', 'Your logistics application was submitted and is waiting for a compliance reviewer.', to=(services.COMPANY,))
+        services.notify(application.company, 'New application to review',
+                        f'{application.company.organisation.name} submitted its logistics application for review.',
+                        to=services.review_audience(application), exclude=request.user)
         # The in-app rows above reach only people already tied to the company;
         # the desk has not claimed it yet, so it hears by email.
         transaction.on_commit(lambda: notify_desk_of_submission(application))
@@ -292,6 +321,16 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
                 application.status = 'awaiting_information'
                 application.save(update_fields=['status', 'updated_at'])
         services.audit(request, application.company, 'document_uploaded', document_id=str(document.pk), version=document.version)
+        # Once the application has left the applicant's hands, a new file is
+        # something a reviewer has to look at; say what it is and whether it
+        # replaces an earlier upload.
+        if application.status != 'draft':
+            what = f'a new version (v{document.version}) replacing an earlier upload' if previous else 'a new document'
+            services.notify(
+                application.company, f'Document uploaded: {document.title}',
+                f'{application.company.organisation.name} uploaded {what}. It is waiting for review in Document review.',
+                to=services.review_audience(application), exclude=request.user,
+            )
         return Response(s.DocumentSerializer(document, context=self.context()).data, status=201)
 
     @extend_schema(responses=s.ChecklistItemSerializer(many=True))
@@ -316,7 +355,8 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         item = payload.save(application=application, raised_by=request.user)
         application.status = 'awaiting_information'
         application.save(update_fields=['status', 'updated_at'])
-        services.notify(application.company, 'Information requested', item.reason)
+        services.notify(application.company, f'Information requested: {item.reason}', services.request_body(item),
+                        to=(services.COMPANY,), exclude=request.user)
         services.audit(request, application.company, 'information_requested', request_id=str(item.pk))
         return Response(s.InformationRequestSerializer(item).data, status=201)
 
@@ -356,7 +396,14 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.reviewed_at = timezone.now()
         application.save(update_fields=['status', 'rationale', 'reviewed_at', 'updated_at'])
         services.audit(request, application.company, 'decision_recorded', verdict=application.status, rationale=application.rationale)
-        services.notify(application.company, 'Application decision', application.status)
+        label = services.DECISION_LABELS.get(application.status, application.status)
+        services.notify(application.company, f'Application decision: {label}',
+                        application.rationale or f'Your logistics application was {label.lower()}.',
+                        to=(services.COMPANY,))
+        services.notify(application.company, f'Decision recorded: {label}',
+                        f'{application.company.organisation.name}: {application.rationale}',
+                        to=(services.REVIEWERS,), exclude=request.user)
+        services.sync_organisation_status(application, request.user)
         return Response(self.get_serializer(application).data)
 
     @extend_schema(responses=s.SummarySerializer)
@@ -506,6 +553,9 @@ class DocumentViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, AtomicVi
         document.reviewed_by, document.reviewed_at = request.user, timezone.now()
         document.save(update_fields=['status', 'review_notes', 'reviewed_by', 'reviewed_at', 'updated_at'])
         if document.status == 'rejected':
+            services.notify(application.company, f'Document rejected: {document.title}',
+                            document.review_notes + ' Upload a replacement from your documents page.',
+                            to=(services.COMPANY,), exclude=request.user)
             application.sections.filter(key=document.domain).update(status='attention', score=0)
             if application.status != 'conditionally_approved':
                 application.status = 'awaiting_information'
@@ -561,7 +611,16 @@ class RequestViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, AtomicVie
         response = payload.save(request=item, author=request.user)
         item.status = 'responded'
         item.save(update_fields=['status', 'updated_at'])
-        services.notify(application.company, 'Information response received', item.reason)
+        titles = [doc.title for doc in documents]
+        services.notify(
+            application.company, f'Response received: {item.reason}',
+            '\n'.join(filter(None, [
+                f'{application.company.organisation.name} answered the request.',
+                payload.validated_data.get('message', '').strip(),
+                ('Evidence attached: ' + '; '.join(titles) + '. Verify it in Document review before accepting.') if titles else '',
+            ])),
+            to=services.review_audience(application), exclude=request.user,
+        )
         services.audit(request, application.company, 'request_responded', request_id=str(item.pk))
         return Response(s.RequestResponseSerializer(response).data, status=201)
 
@@ -610,7 +669,9 @@ class RequestViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, AtomicVie
         item.review_notes = 'Withdrawn by the reviewer: ' + payload.validated_data['notes']
         item.save(update_fields=['status', 'review_notes', 'updated_at'])
         services.resume_review(application)
-        services.notify(application.company, 'Information request closed', item.reason)
+        services.notify(application.company, f'Information request closed: {item.reason}',
+                        'The reviewer no longer needs this. ' + payload.validated_data['notes'],
+                        to=(services.COMPANY,), exclude=request.user)
         services.audit(request, application.company, 'request_withdrawn', request_id=str(item.pk))
         return Response(self.get_serializer(item).data)
 
