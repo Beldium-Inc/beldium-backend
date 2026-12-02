@@ -258,8 +258,41 @@ class ApprovalCondition(TimeStampedModel):
     description = models.TextField()
     due_date = models.DateField()
     service_scope = models.CharField(max_length=100, blank=True)
+    # What the officer asked for, so the applicant uploads against it and the
+    # evidence lands in the right review section.
+    requested_document_type = models.CharField(max_length=100, blank=True)
+    domain = models.CharField(max_length=30, choices=Domain.choices, blank=True)
+    instructions = models.TextField(blank=True)
+    # Resolution is an explicit officer action; uploading evidence never sets these.
     cleared_at = models.DateTimeField(null=True, blank=True)
     cleared_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+')
+    resolution_notes = models.TextField(blank=True)
+    resolved_document = models.ForeignKey('LogisticsDocument', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    resolved_version = models.PositiveIntegerField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['due_date', 'created_at']
+
+    def current_evidence(self):
+        return self.documents.filter(is_current=True)
+
+    @property
+    def status(self):
+        """open, under_review, evidence_accepted, evidence_rejected or resolved.
+
+        Worked out from the linked evidence each time instead of stored, so it
+        cannot drift from the documents it describes.
+        """
+        if self.cleared_at:
+            return 'resolved'
+        statuses = set(self.current_evidence().values_list('status', flat=True))
+        if not statuses:
+            return 'open'
+        if 'rejected' in statuses:
+            return 'evidence_rejected'
+        if 'pending' in statuses:
+            return 'under_review'
+        return 'evidence_accepted'
 
 
 class LogisticsDocument(TimeStampedModel):

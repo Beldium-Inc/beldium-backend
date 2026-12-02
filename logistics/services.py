@@ -151,6 +151,46 @@ def resume_review(application):
     application.save(update_fields=['status', 'updated_at'])
 
 
+def outstanding_condition_for(application, data, previous):
+    """The open condition an upload answers when the uploader did not name one.
+
+    The version being replaced may already be evidence for an open condition,
+    or exactly one open condition may ask for this document type. Anything
+    less certain stays unlinked; the reviewer can link it by hand.
+    """
+    if previous is not None and previous.condition_id and not previous.condition.cleared_at:
+        return previous.condition
+    matches = list(application.conditions.filter(cleared_at__isnull=True, requested_document_type=data['document_type'])[:2])
+    return matches[0] if len(matches) == 1 else None
+
+
+def supersede_for_condition(application, data, condition):
+    """Retire the current version of this document type so the upload can answer ``condition``.
+
+    The replaced file may never have been linked to a condition (an original
+    CAC uploaded at onboarding), so unlike an ordinary new version the link
+    may change. The review section, scope, vehicle and driver carry over, which
+    keeps the register to one current row per document type.
+    Returns the replaced version (or None) and the fields the new one inherits.
+    """
+    if condition.application_id != application.pk or condition.cleared_at:
+        raise ConflictError('Choose an outstanding condition for this application.', code='condition_not_open')
+    if condition.requested_document_type and data['document_type'] != condition.requested_document_type:
+        raise ConflictError('Upload the document type this condition asks for.', code='condition_document_type')
+    if condition.domain and data['domain'] != condition.domain:
+        raise ConflictError('Upload this evidence to the section the condition names.', code='condition_domain')
+    previous = application.documents.filter(document_type=data['document_type'], is_current=True).first()
+    if previous is None:
+        return None, {'service_scope': data.get('service_scope') or condition.service_scope}
+    if previous.domain != data['domain']:
+        raise ConflictError('A document version must retain its domain, scope and linked records.', code='document_identity_changed')
+    if previous.condition_id and previous.condition_id != condition.pk and not previous.condition.cleared_at:
+        raise ConflictError('That document is evidence for another open condition.', code='document_linked_elsewhere')
+    previous.is_current = False
+    previous.save(update_fields=['is_current'])
+    return previous, {'service_scope': previous.service_scope, 'vehicle': previous.vehicle, 'driver': previous.driver}
+
+
 def is_mineral_company(company):
     return any('mineral' in service.lower() for service in company.services)
 
