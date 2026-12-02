@@ -100,8 +100,31 @@ class TransactionEvidenceExportTests(APITestCase):
         )
         reviewer = User.objects.create_user("reviewer@example.com", "Password-2026!")
         OrganisationMembership.objects.create(organisation=partner, user=reviewer, role="reviewer")
+        self.transaction.compliance_partners.add(partner)
         self.client.force_authenticate(reviewer)
         self.assertEqual(self.client.get(self.url).status_code, 200)
+
+    def test_verified_partner_cannot_export_unlinked_transaction(self):
+        partner = Organisation.objects.create(
+            name="Unlinked Compliance", organisation_type="compliance_partner",
+            verification_status="verified",
+        )
+        reviewer = User.objects.create_user("unlinked@example.com", "Password-2026!")
+        OrganisationMembership.objects.create(organisation=partner, user=reviewer, role="reviewer")
+        other_transaction = Transaction.objects.create(
+            rfq=self.rfq, mine_site=self.site, buyer_organisation=self.buyer,
+            seller_organisation=self.seller, mineral="Lithium", committed_tonnes=5,
+        )
+        other_transaction.compliance_partners.add(partner)
+        self.client.force_authenticate(reviewer)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertEqual(self.client.get(reverse("ecosystem-transaction-evidence-export", args=[other_transaction.id])).status_code, 200)
+        today = timezone.localdate().isoformat()
+        response = self.client.get(reverse("ecosystem-transaction-evidence-export-range"), {
+            "start_date": today, "end_date": today,
+        })
+        rows = list(csv.reader(io.StringIO(response.content.decode())))
+        self.assertEqual({row[0] for row in rows[1:]}, {other_transaction.reference})
 
     def test_range_csv_includes_all_transactions_and_logs_once(self):
         another = Transaction.objects.create(
@@ -131,3 +154,16 @@ class TransactionEvidenceExportTests(APITestCase):
             "start_date": (timezone.localdate() - timedelta(days=1)).isoformat(),
             "end_date": timezone.localdate().isoformat(),
         }).status_code, 403)
+
+    def test_range_is_limited_to_92_calendar_days(self):
+        self.client.force_authenticate(self.beldium_staff)
+        url = reverse("ecosystem-transaction-evidence-export-range")
+        today = timezone.localdate()
+        self.assertEqual(self.client.get(url, {
+            "start_date": (today - timedelta(days=91)).isoformat(),
+            "end_date": today.isoformat(),
+        }).status_code, 200)
+        self.assertEqual(self.client.get(url, {
+            "start_date": (today - timedelta(days=92)).isoformat(),
+            "end_date": today.isoformat(),
+        }).status_code, 400)

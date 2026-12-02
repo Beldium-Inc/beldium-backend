@@ -12,16 +12,25 @@ EXPORT_ROLES = {
 }
 
 
-def can_export(user):
+def verified_compliance_partner_ids(user):
+    if not user.is_authenticated or not user.is_active:
+        return []
+    return list(OrganisationMembership.objects.filter(
+        user=user, is_active=True, role__in=EXPORT_ROLES,
+        organisation__organisation_type="compliance_partner",
+        organisation__verification_status="verified",
+    ).values_list("organisation_id", flat=True))
+
+
+def can_export(user, transaction=None):
     if not user.is_authenticated or not user.is_active:
         return False
     if user.is_staff or user.is_superuser:
         return True
-    return OrganisationMembership.objects.filter(
-        user=user, is_active=True, role__in=EXPORT_ROLES,
-        organisation__organisation_type="compliance_partner",
-        organisation__verification_status="verified",
-    ).exists()
+    partner_ids = verified_compliance_partner_ids(user)
+    if transaction is None:
+        return bool(partner_ids)
+    return transaction.compliance_partners.filter(id__in=partner_ids).exists()
 
 
 def actor_role_for_transaction(user, transaction):

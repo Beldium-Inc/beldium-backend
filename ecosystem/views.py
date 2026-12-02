@@ -23,7 +23,7 @@ from ecosystem.models import (
     TransactionStageEvent,
     stage_index,
 )
-from ecosystem.evidence_export import build_evidence, can_export
+from ecosystem.evidence_export import build_evidence, can_export, verified_compliance_partner_ids
 from ecosystem.permissions import IsEcosystemParticipant, visible_organisation_filter
 from accounts.audit import record_account_event
 from ecosystem.serializers import (
@@ -88,7 +88,10 @@ class TransactionViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         if self.action in {"evidence_export", "evidence_export_range"} and can_export(self.request.user):
-            return Transaction.objects.select_related("rfq", "mine_site", "finance_invoice")
+            qs = Transaction.objects.select_related("rfq", "mine_site", "finance_invoice")
+            if self.request.user.is_staff or self.request.user.is_superuser:
+                return qs
+            return qs.filter(compliance_partners__id__in=verified_compliance_partner_ids(self.request.user)).distinct()
         return _transaction_queryset(self.request.user)
 
     @action(detail=True, methods=["get"], url_path="evidence-export")
@@ -96,6 +99,8 @@ class TransactionViewSet(viewsets.ModelViewSet):
         if not can_export(request.user):
             raise PermissionDenied("Only Beldium staff and verified compliance partners may export evidence.")
         transaction = self.get_object()
+        if not can_export(request.user, transaction):
+            raise PermissionDenied("Your firm is not linked to this transaction.")
         export_format = request.query_params.get("file_format", "json").lower()
         if export_format not in {"json", "csv"}:
             return Response({"detail": "Format must be json or csv."}, status=400)
@@ -117,12 +122,18 @@ class TransactionViewSet(viewsets.ModelViewSet):
         if not can_export(request.user):
             raise PermissionDenied("Only Beldium staff and verified compliance partners may export evidence.")
         try:
-            start_date = date.fromisoformat(request.query_params["start_date"])
-            end_date = date.fromisoformat(request.query_params["end_date"])
+            start_raw = request.query_params["start_date"]
+            end_raw = request.query_params["end_date"]
+            start_date = date.fromisoformat(start_raw)
+            end_date = date.fromisoformat(end_raw)
+            if start_raw != start_date.isoformat() or end_raw != end_date.isoformat():
+                raise ValueError("Dates must use YYYY-MM-DD")
         except (KeyError, ValueError):
             return Response({"detail": "start_date and end_date must be YYYY-MM-DD."}, status=400)
         if end_date < start_date:
             return Response({"detail": "end_date must be on or after start_date."}, status=400)
+        if (end_date - start_date).days >= 92:
+            return Response({"detail": "Date range cannot exceed 92 calendar days."}, status=400)
         transactions = self.get_queryset().filter(
             created_at__date__range=(start_date, end_date)
         ).order_by("created_at", "id")
