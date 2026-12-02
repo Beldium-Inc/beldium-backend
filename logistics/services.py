@@ -16,6 +16,30 @@ EDITABLE = {'draft', 'awaiting_information', 'rejected'}
 REVIEWABLE = {'under_review', 'awaiting_information', 'conditionally_approved'}
 
 
+def is_independent(company):
+    """An owner-driver filed through the independent operator flow."""
+    return (company.representative or {}).get('relationship') == 'Owner-driver'
+
+
+def lifecycle_email(application, event):
+    """Log and send one application milestone email (LC-02)."""
+    from common import lifecycle
+
+    company = application.company
+    return lifecycle.record(
+        event, sector='logistics', application=application, reference=company.reference,
+        organisation=company.organisation,
+        recipient=lifecycle.applicant_email(contact=company.contact_email, user=application.created_by,
+                                            organisation=company.organisation),
+        link=lifecycle.portal_link(
+            application.created_by, '/logistics/partner/application',
+            logistics_path='/independent/compliance' if is_independent(company) else '/portal/application-record'),
+        cycle=lifecycle.cycle_of(application.submitted_at),
+        when=application.reviewed_at if event == lifecycle.VERIFIED else timezone.now(),
+        label='independent logistics operator' if is_independent(company) else 'logistics',
+    )
+
+
 def audit(request, company, event, **metadata):
     record_account_event(request, 'logistics.' + event, company_id=str(company.pk), organisation_id=str(company.organisation_id), **metadata)
 

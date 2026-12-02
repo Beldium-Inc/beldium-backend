@@ -665,6 +665,7 @@ class ApplicationViewSet(MiningViewSetMixin, viewsets.ModelViewSet):
         # The in-app bell is derived from pending, unclaimed applications; the
         # email is sent only once the row is committed so the link resolves.
         transaction.on_commit(lambda: notifications.notify_desk_of_application(application))
+        notifications.lifecycle_email(application, "submitted")
 
     def perform_update(self, serializer):
         if not can_decide(self.request.user) and serializer.instance.created_by_id != self.request.user.id:
@@ -702,6 +703,9 @@ class ApplicationViewSet(MiningViewSetMixin, viewsets.ModelViewSet):
             self.record(
                 "application_claimed", target=application.reference, application_id=str(application.id),
             )
+            # Only the first claim emails the miner; a release and re-claim
+            # finds the milestone already logged.
+            notifications.lifecycle_email(application, "picked_up")
         return Response(ApplicationSerializer(application, context={"request": request}).data)
 
     @extend_schema(request=None, responses=ApplicationSerializer)
@@ -856,6 +860,7 @@ class ApplicationViewSet(MiningViewSetMixin, viewsets.ModelViewSet):
             "application_approved", target=application.reference, detail=f"{site.name} verified.",
             application_id=str(application.id), site_id=str(site.id),
         )
+        notifications.lifecycle_email(application, "verified")
         return Response(ApplicationSerializer(application, context={"request": request}).data)
 
     @extend_schema(request=ApplicationDecisionSerializer, responses=ApplicationSerializer)

@@ -241,6 +241,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.status = 'under_review'
         application.save(update_fields=['status', 'updated_at'])
         services.audit(request, application.company, 'review_started', application_id=str(application.pk))
+        services.lifecycle_email(application, 'picked_up')
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=None, responses=s.ApplicationSerializer)
@@ -260,6 +261,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         # The in-app rows above reach only people already tied to the company;
         # the desk has not claimed it yet, so it hears by email.
         transaction.on_commit(lambda: notify_desk_of_submission(application))
+        services.lifecycle_email(application, 'submitted')
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=s.DomainReviewInputSerializer, responses=s.DomainSerializer, parameters=[OpenApiParameter('key', OpenApiTypes.STR, OpenApiParameter.PATH)])
@@ -424,6 +426,9 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
                         f'{application.company.organisation.name}: {application.rationale}',
                         to=(services.REVIEWERS,), exclude=request.user)
         services.sync_organisation_status(application, request.user)
+        if application.status == 'approved':
+            # Conditional approval is not full verification.
+            services.lifecycle_email(application, 'verified')
         return Response(self.get_serializer(application).data)
 
     @extend_schema(responses=s.SummarySerializer)

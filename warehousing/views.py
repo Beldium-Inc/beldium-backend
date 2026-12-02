@@ -291,6 +291,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.status = "under_review"
         application.save(update_fields=["status", "updated_at"])
         services.audit(request, application.warehouse, "review_started", application_id=str(application.pk))
+        services.lifecycle_email(application, "picked_up")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=None, responses=s.ApplicationSerializer)
@@ -304,6 +305,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.save(update_fields=["status", "submitted_at", "updated_at"])
         services.audit(request, application.warehouse, "application_submitted", application_id=str(application.pk))
         services.notify(application.warehouse, "Warehousing application submitted", "An warehousing application is ready for review.")
+        services.lifecycle_email(application, "submitted")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=s.DomainReviewInputSerializer, responses=s.DomainSerializer, parameters=[OpenApiParameter("key", OpenApiTypes.STR, OpenApiParameter.PATH)])
@@ -407,6 +409,9 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.save(update_fields=["status", "rationale", "reviewed_at", "updated_at"])
         services.audit(request, application.warehouse, "decision_recorded", verdict=application.status)
         services.notify(application.warehouse, "Warehousing application decision", application.status)
+        if application.status == "approved":
+            # Conditional approval is not full verification.
+            services.lifecycle_email(application, "verified")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(responses=s.SummarySerializer)

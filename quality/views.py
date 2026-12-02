@@ -21,6 +21,7 @@ from organisations.models import Organisation
 from accounts import mfa
 from quality import audit_log
 from quality import bridge
+from compliance.workflow import picked_up as compliance_picked_up
 from quality import permissions
 from quality import roles as role_data
 from quality import rules
@@ -31,6 +32,30 @@ from quality import services
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
+
+
+def lifecycle_email(app, event):
+    """Milestone email for a quality application (LC-02).
+
+    An application mirrored from partner onboarding is emailed through the
+    compliance workflow, which owns its status; this covers the quality desk's
+    own organisation and professional applications.
+    """
+    from common import lifecycle
+
+    if getattr(app, "compliance_application_id", None):
+        if event == lifecycle.PICKED_UP:
+            compliance_picked_up(app.compliance_application)
+        return None
+    professional = isinstance(app, m.QualityProfessionalApplication)
+    user = app.applicant if professional else None
+    return lifecycle.record(
+        event, sector="quality", application=app, reference=app.reference, organisation=app.organisation,
+        recipient=lifecycle.applicant_email(user=user, organisation=None if professional else app.organisation),
+        link=lifecycle.portal_link(user, "/quality"),
+        cycle=lifecycle.cycle_of(app.submitted_at),
+        label="quality and control professional" if professional else "quality and control",
+    )
 
 class AtomicViewSet(viewsets.GenericViewSet):
     """Every call runs in one transaction. A successful write is written to
@@ -234,6 +259,7 @@ class QualityApplicationViewSet(
         app = serializer.save(organisation=org)
         app.audit = [services.audit_entry(self.request.user, "submitted", "Application submitted")]
         app.save(update_fields=["audit"])
+        lifecycle_email(app, "submitted")
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -327,6 +353,9 @@ class QualityApplicationViewSet(
         app.audit = [*app.audit, services.audit_entry(request.user, "decision", f"Status set to {app.status}. {note}".strip())]
         app.save(update_fields=["status", "decision_note", "audit", "updated_at"])
         bridge.carry_decision_back(app, request.user, note)
+        lifecycle_email(app, "picked_up")
+        if app.status == m.ApplicationStatus.APPROVED:
+            lifecycle_email(app, "verified")
         _notify_users(_organisation_users(app.organisation), "Quality application decision", f"{app.reference} was {app.status}.", "application_decision", application=app)
         return Response(s.QualityApplicationSerializer(app).data)
 
@@ -342,6 +371,7 @@ class QualityApplicationViewSet(
             app.status = m.ApplicationStatus.IN_REVIEW
         app.audit = [*app.audit, services.audit_entry(request.user, "assigned", "Application assigned for review")]
         app.save(update_fields=["assigned_to", "status", "audit", "updated_at"])
+        lifecycle_email(app, "picked_up")
         return Response(s.QualityApplicationSerializer(app).data)
 
 
@@ -405,6 +435,7 @@ class QualityProfessionalApplicationViewSet(
             experience=data["experience"], declaration=data["declaration"],
             audit=[services.audit_entry(request.user, "submitted", "Application submitted")],
         )
+        lifecycle_email(application, "submitted")
         for document_type, (title, upload) in files.items():
             m.QualityProfessionalDocument.objects.create(
                 application=application, document_type=document_type, title=title, file=upload,
@@ -430,6 +461,9 @@ class QualityProfessionalApplicationViewSet(
         )]
         application.save(update_fields=["status", "decision_note", "audit", "updated_at"])
         _notify_users([application.applicant], "Professional application decision", f"{application.reference} was {application.status}.", "professional_application_decision")
+        lifecycle_email(application, "picked_up")
+        if application.status == m.ApplicationStatus.APPROVED:
+            lifecycle_email(application, "verified")
         return Response(self.get_serializer(application).data)
 
     @action(detail=True, methods=["get"], url_path=r"documents/(?P<doc_id>[^/.]+)/download", url_name="document-download")

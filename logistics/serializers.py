@@ -373,12 +373,26 @@ class ChecklistItemSerializer(serializers.Serializer):
     expires_on = serializers.DateField(allow_null=True)
 
 
+class MilestoneEmailSerializer(serializers.Serializer):
+    """One row of the milestone email delivery log (LC-02). No message body."""
+
+    id = serializers.UUIDField()
+    event = serializers.CharField()
+    status = serializers.CharField()
+    recipient = serializers.EmailField()
+    attempts = serializers.IntegerField()
+    last_error = serializers.CharField()
+    created_at = serializers.DateTimeField()
+    sent_at = serializers.DateTimeField(allow_null=True)
+
+
 class ApplicationSerializer(OwnedSerializer):
     sections = DomainSerializer(many=True, read_only=True)
     conditions = ConditionSerializer(many=True, read_only=True)
     progress = serializers.SerializerMethodField()
     risk = serializers.SerializerMethodField()
     reviewer_name = serializers.SerializerMethodField()
+    milestone_emails = serializers.SerializerMethodField()
 
     class Meta:
         model = m.LogisticsApplication
@@ -390,6 +404,11 @@ class ApplicationSerializer(OwnedSerializer):
         if reviewer is None:
             return ''
         return ' '.join(part for part in [reviewer.first_name, reviewer.last_name] if part) or reviewer.email
+
+    @extend_schema_field(MilestoneEmailSerializer(many=True))
+    def get_milestone_emails(self, obj):
+        from common.lifecycle import log_for
+        return MilestoneEmailSerializer(log_for(obj).order_by('created_at'), many=True).data
 
     def get_progress(self, obj) -> dict:
         from logistics.services import progress
