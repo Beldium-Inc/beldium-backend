@@ -223,17 +223,60 @@ class DomainReviewInputSerializer(serializers.Serializer):
 
 class ConditionSerializer(serializers.ModelSerializer):
     is_overdue = serializers.SerializerMethodField()
+    status = serializers.SerializerMethodField()
+    cleared_by_name = serializers.SerializerMethodField()
+    evidence = serializers.SerializerMethodField()
 
     class Meta:
         model = m.ApprovalCondition
-        fields = ['id', 'title', 'description', 'due_date', 'service_scope', 'cleared_at', 'is_overdue']
-        read_only_fields = ['id', 'cleared_at', 'is_overdue']
+        fields = ['id', 'application', 'title', 'description', 'due_date', 'service_scope',
+                  'requested_document_type', 'domain', 'instructions', 'status',
+                  'cleared_at', 'cleared_by', 'cleared_by_name', 'resolution_notes',
+                  'resolved_document', 'resolved_version', 'is_overdue', 'evidence', 'created_at']
+        read_only_fields = ['id', 'application', 'status', 'cleared_at', 'cleared_by', 'cleared_by_name',
+                            'resolution_notes', 'resolved_document', 'resolved_version', 'is_overdue',
+                            'evidence', 'created_at']
 
     def validate_due_date(self, value):
         return future_date(value)
 
+    def validate(self, attrs):
+        from compliance.logistics_documents import LOGISTICS_DOCUMENT_DOMAINS
+
+        document_type = attrs.get('requested_document_type', '')
+        expected = LOGISTICS_DOCUMENT_DOMAINS.get(document_type)
+        if expected:
+            if attrs.get('domain') and attrs['domain'] != expected:
+                raise serializers.ValidationError({'domain': 'This document type belongs to a different review section.'})
+            attrs['domain'] = expected
+        return attrs
+
     def get_is_overdue(self, obj) -> bool:
         return not obj.cleared_at and obj.due_date < timezone.localdate()
+
+    @extend_schema_field(serializers.ChoiceField(choices=['open', 'under_review', 'evidence_accepted', 'evidence_rejected', 'resolved']))
+    def get_status(self, obj) -> str:
+        return obj.status
+
+    def get_cleared_by_name(self, obj) -> str:
+        user = obj.cleared_by
+        if user is None:
+            return ''
+        return ' '.join(part for part in [user.first_name, user.last_name] if part) or user.email
+
+    @extend_schema_field(serializers.ListField(child=serializers.DictField()))
+    def get_evidence(self, obj):
+        """Every version submitted against this condition, newest first.
+
+        The same document rows the register lists, so nothing is duplicated.
+        """
+        request = self.context.get('request')
+        if request is None:
+            return []
+        from logistics.views import visible_documents
+
+        documents = visible_documents(request.user, obj.documents.all()).order_by('-version', '-created_at')
+        return DocumentSerializer(documents, many=True, context=self.context).data
 
 
 class DocumentUploadSerializer(serializers.ModelSerializer):
@@ -261,9 +304,32 @@ class DocumentUploadSerializer(serializers.ModelSerializer):
 
 
 class ConditionEvidenceUploadSerializer(DocumentUploadSerializer):
+    """Evidence for one condition. Domain and type default to what the condition asked for."""
+
     class Meta:
         model = m.LogisticsDocument
         fields = ['domain', 'document_type', 'title', 'issuer', 'reference', 'issued_on', 'expires_on', 'file']
+        extra_kwargs = {'domain': {'required': False}, 'document_type': {'required': False}}
+
+    def validate(self, attrs):
+        condition = self.context['condition']
+        if condition.requested_document_type:
+            if attrs.get('document_type') and attrs['document_type'] != condition.requested_document_type:
+                raise serializers.ValidationError({'document_type': 'Upload the document type this condition asks for.'})
+            attrs['document_type'] = condition.requested_document_type
+        if condition.domain:
+            if attrs.get('domain') and attrs['domain'] != condition.domain:
+                raise serializers.ValidationError({'domain': 'Upload this evidence to the section the condition names.'})
+            attrs['domain'] = condition.domain
+        if not attrs.get('document_type'):
+            raise serializers.ValidationError({'document_type': 'This field is required.'})
+        if not attrs.get('domain'):
+            raise serializers.ValidationError({'domain': 'This field is required.'})
+        return super().validate(attrs)
+
+
+class ConditionLinkSerializer(serializers.Serializer):
+    document = serializers.UUIDField()
 
 
 class DocumentSerializer(serializers.ModelSerializer):
@@ -307,12 +373,26 @@ class ChecklistItemSerializer(serializers.Serializer):
     expires_on = serializers.DateField(allow_null=True)
 
 
+class MilestoneEmailSerializer(serializers.Serializer):
+    """One row of the milestone email delivery log (LC-02). No message body."""
+
+    id = serializers.UUIDField()
+    event = serializers.CharField()
+    status = serializers.CharField()
+    recipient = serializers.EmailField()
+    attempts = serializers.IntegerField()
+    last_error = serializers.CharField()
+    created_at = serializers.DateTimeField()
+    sent_at = serializers.DateTimeField(allow_null=True)
+
+
 class ApplicationSerializer(OwnedSerializer):
     sections = DomainSerializer(many=True, read_only=True)
     conditions = ConditionSerializer(many=True, read_only=True)
     progress = serializers.SerializerMethodField()
     risk = serializers.SerializerMethodField()
     reviewer_name = serializers.SerializerMethodField()
+    milestone_emails = serializers.SerializerMethodField()
 
     class Meta:
         model = m.LogisticsApplication
@@ -324,6 +404,11 @@ class ApplicationSerializer(OwnedSerializer):
         if reviewer is None:
             return ''
         return ' '.join(part for part in [reviewer.first_name, reviewer.last_name] if part) or reviewer.email
+
+    @extend_schema_field(MilestoneEmailSerializer(many=True))
+    def get_milestone_emails(self, obj):
+        from common.lifecycle import log_for
+        return MilestoneEmailSerializer(log_for(obj).order_by('created_at'), many=True).data
 
     def get_progress(self, obj) -> dict:
         from logistics.services import progress

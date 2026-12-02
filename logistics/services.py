@@ -10,10 +10,34 @@ from compliance.logistics_documents import (
     LOGISTICS_DOCUMENT_CONDITIONS, LOGISTICS_DOCUMENT_DOMAINS, LOGISTICS_DOCUMENT_TITLES, LOGISTICS_DOCUMENTS,
     LOGISTICS_REQUIRED_DOCUMENT_TYPES,
 )
-from logistics import metadata, models as m
+from logistics import metadata, mineral, models as m
 
 EDITABLE = {'draft', 'awaiting_information', 'rejected'}
 REVIEWABLE = {'under_review', 'awaiting_information', 'conditionally_approved'}
+
+
+def is_independent(company):
+    """An owner-driver filed through the independent operator flow."""
+    return (company.representative or {}).get('relationship') == 'Owner-driver'
+
+
+def lifecycle_email(application, event):
+    """Log and send one application milestone email (LC-02)."""
+    from common import lifecycle
+
+    company = application.company
+    return lifecycle.record(
+        event, sector='logistics', application=application, reference=company.reference,
+        organisation=company.organisation,
+        recipient=lifecycle.applicant_email(contact=company.contact_email, user=application.created_by,
+                                            organisation=company.organisation),
+        link=lifecycle.portal_link(
+            application.created_by, '/logistics/partner/application',
+            logistics_path='/independent/compliance' if is_independent(company) else '/portal/application-record'),
+        cycle=lifecycle.cycle_of(application.submitted_at),
+        when=application.reviewed_at if event == lifecycle.VERIFIED else timezone.now(),
+        label='independent logistics operator' if is_independent(company) else 'logistics',
+    )
 
 
 def audit(request, company, event, **metadata):
@@ -151,15 +175,74 @@ def resume_review(application):
     application.save(update_fields=['status', 'updated_at'])
 
 
+def outstanding_condition_for(application, data, previous):
+    """The open condition an upload answers when the uploader did not name one.
+
+    The version being replaced may already be evidence for an open condition,
+    or exactly one open condition may ask for this document type. Anything
+    less certain stays unlinked; the reviewer can link it by hand.
+    """
+    if previous is not None and previous.condition_id and not previous.condition.cleared_at:
+        return previous.condition
+    matches = list(application.conditions.filter(cleared_at__isnull=True, requested_document_type=data['document_type'])[:2])
+    return matches[0] if len(matches) == 1 else None
+
+
+def supersede_for_condition(application, data, condition):
+    """Retire the current version of this document type so the upload can answer ``condition``.
+
+    The replaced file may never have been linked to a condition (an original
+    CAC uploaded at onboarding), so unlike an ordinary new version the link
+    may change. The review section, scope, vehicle and driver carry over, which
+    keeps the register to one current row per document type.
+    Returns the replaced version (or None) and the fields the new one inherits.
+    """
+    if condition.application_id != application.pk or condition.cleared_at:
+        raise ConflictError('Choose an outstanding condition for this application.', code='condition_not_open')
+    if condition.requested_document_type and data['document_type'] != condition.requested_document_type:
+        raise ConflictError('Upload the document type this condition asks for.', code='condition_document_type')
+    if condition.domain and data['domain'] != condition.domain:
+        raise ConflictError('Upload this evidence to the section the condition names.', code='condition_domain')
+    previous = application.documents.filter(document_type=data['document_type'], is_current=True).first()
+    if previous is None:
+        return None, {'service_scope': data.get('service_scope') or condition.service_scope}
+    if previous.domain != data['domain']:
+        raise ConflictError('A document version must retain its domain, scope and linked records.', code='document_identity_changed')
+    if previous.condition_id and previous.condition_id != condition.pk and not previous.condition.cleared_at:
+        raise ConflictError('That document is evidence for another open condition.', code='document_linked_elsewhere')
+    previous.is_current = False
+    previous.save(update_fields=['is_current'])
+    return previous, {'service_scope': previous.service_scope, 'vehicle': previous.vehicle, 'driver': previous.driver}
+
+
 def is_mineral_company(company):
-    return any('mineral' in service.lower() for service in company.services)
+    return mineral.services_mention_minerals(company)
+
+
+def set_mineral_applicability(application, data=None):
+    """Make the mineral domain applicable exactly when minerals are required.
+
+    A change of applicability throws away any verdict the domain held: a
+    "passed" recorded while it was not applicable says nothing about a
+    declaration the reviewer has not seen, so it goes back to pending.
+    """
+    section = application.sections.filter(key=m.Domain.MINERAL).first()
+    if section is None:
+        return
+    applicable = mineral.mineral_required(application, section.data if data is None else data)
+    if section.applicable == applicable:
+        return
+    section.applicable = applicable
+    section.status, section.score = 'pending', 0
+    section.reviewed_by, section.reviewed_at, section.review_notes = None, None, ''
+    section.save(update_fields=['applicable', 'status', 'score', 'reviewed_by', 'reviewed_at', 'review_notes', 'updated_at'])
 
 
 def sync_mineral_section(company):
     """Keep the mineral domain in step with the declared services while the applicant can still edit."""
     application = m.LogisticsApplication.objects.filter(company=company, status__in=EDITABLE).first()
     if application:
-        application.sections.filter(key=m.Domain.MINERAL).update(applicable=is_mineral_company(company))
+        set_mineral_applicability(application)
 
 
 def initialise(application):
@@ -263,6 +346,12 @@ def require_approval(application, conditional=False):
     allowed = {'passed', 'attention'} if conditional else {'passed'}
     if application.sections.filter(applicable=True).exclude(status__in=allowed).exists():
         raise ConflictError('Complete the required domain sign-offs.', code='domains_not_cleared')
+    # A verdict with nothing behind it (recorded while the domain was not
+    # applicable, or before the applicant supplied it) is not a pass.
+    empty = [s.key for s in application.sections.filter(applicable=True, status='passed') if not s.data]
+    if empty:
+        raise ConflictError('A passed domain has no applicant details behind it; review it again.',
+                            code='domain_data_missing', details={'domains': empty})
     if not conditional and application.conditions.filter(cleared_at__isnull=True).exists():
         raise ConflictError('Clear all approval conditions first.', code='conditions_not_cleared')
     if not conditional and application.company.restrictions.filter(resolved_at__isnull=True).exists():

@@ -24,7 +24,7 @@ from organisations.rights import build_me
 from organisations.models import OrganisationMembership
 from common.exceptions import ConflictError
 from compliance.logistics_documents import LOGISTICS_DOCUMENT_TITLES, LOGISTICS_EVIDENCE_DOMAINS
-from logistics import models as m, serializers as s, services
+from logistics import mineral, models as m, serializers as s, services
 from logistics.permissions import company_ids, can_review, can_edit, can_see_driver_details, assert_editor, assert_reviewer, is_desk, EDIT_ROLES, SECTOR
 
 
@@ -199,10 +199,15 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         section = get_object_or_404(application.sections, key=key)
         payload = s.SectionInputSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
+        if key == m.Domain.MINERAL:
+            mineral.validate_declaration(application, payload.validated_data['data'])
         section.data = payload.validated_data['data']
         section.status, section.score = 'pending', 0
         section.reviewed_by, section.reviewed_at = None, None
         section.save()
+        if key == m.Domain.MINERAL:
+            services.set_mineral_applicability(application, section.data)
+            section.refresh_from_db()
         services.audit(request, application.company, 'section_updated', application_id=str(application.pk), domain=key)
         return Response(s.DomainSerializer(section).data)
 
@@ -236,6 +241,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.status = 'under_review'
         application.save(update_fields=['status', 'updated_at'])
         services.audit(request, application.company, 'review_started', application_id=str(application.pk))
+        services.lifecycle_email(application, 'picked_up')
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=None, responses=s.ApplicationSerializer)
@@ -255,6 +261,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         # The in-app rows above reach only people already tied to the company;
         # the desk has not claimed it yet, so it hears by email.
         transaction.on_commit(lambda: notify_desk_of_submission(application))
+        services.lifecycle_email(application, 'submitted')
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=s.DomainReviewInputSerializer, responses=s.DomainSerializer, parameters=[OpenApiParameter('key', OpenApiTypes.STR, OpenApiParameter.PATH)])
@@ -269,8 +276,12 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         data = payload.validated_data
         if not data['applicable'] and key != 'mineral':
             raise ConflictError('The baseline policy requires this domain.', code='required_domain')
-        if not data['applicable'] and any('mineral' in x.lower() for x in application.company.services):
-            raise ConflictError('Mineral transport is required for the declared services.', code='required_domain')
+        if key == m.Domain.MINERAL and not data['applicable'] and mineral.mineral_required(application, section.data):
+            # Not applicable needs the operator's own "no", never a missing answer.
+            raise ConflictError('The operator declared mineral haulage, so this domain applies.', code='required_domain')
+        if key == m.Domain.MINERAL and data['applicable'] and mineral.declaration(section.data) is False:
+            raise ConflictError('The operator declared that it does not transport minerals; record this domain as not applicable.',
+                                code='mineral_declared_no')
         if data['status'] == 'passed' and data['applicable']:
             documents = application.documents.filter(domain=key, is_current=True)
             needs_evidence = key in LOGISTICS_EVIDENCE_DOMAINS and not documents.exists()
@@ -301,21 +312,32 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         checklist_addition = not previous and data['document_type'] in LOGISTICS_DOCUMENT_TITLES
         if not checklist_addition:
             services.assert_state(application, services.EDITABLE | {'conditionally_approved', 'approved'})
-        if application.status == 'conditionally_approved' and not data.get('condition') and not checklist_addition:
+        # A file can answer an open condition: named by the uploader, carried
+        # over from the version it replaces, or the one condition asking for it.
+        condition = data.get('condition') or services.outstanding_condition_for(application, data, previous)
+        if application.status == 'conditionally_approved' and not condition and not checklist_addition:
             raise ConflictError('Submit condition evidence or request reopening before changing the application.', code='condition_required')
         if application.status == 'approved' and not previous and not checklist_addition:
             raise ConflictError('Only renewal of existing credentials is allowed after approval.', code='renewal_required')
-        if previous:
-            for field in ['domain', 'service_scope', 'vehicle', 'driver', 'condition']:
+        if condition:
+            previous, inherited = services.supersede_for_condition(application, data, condition)
+            data.update(inherited)
+        elif previous:
+            for field in ['domain', 'service_scope', 'vehicle', 'driver']:
                 if data.get(field, '' if field == 'service_scope' else None) != getattr(previous, field):
                     raise ConflictError('A document version must retain its domain, scope and linked records.', code='document_identity_changed')
             previous.is_current = False
             previous.save(update_fields=['is_current'])
+        extra = {'condition': condition} if condition else {}
         document = payload.save(application=application, uploaded_by=request.user,
                                 original_name=Path(data['file'].name).name,
+                                **extra,
                                 **services.evidence_checks(application, data),
                                 version=previous.version + 1 if previous else 1)
-        if not checklist_addition or application.status in services.EDITABLE:
+        if condition:
+            services.audit(request, application.company, 'condition_evidence_uploaded', condition_id=str(condition.pk),
+                           document_id=str(document.pk), version=document.version)
+        elif not checklist_addition or application.status in services.EDITABLE:
             application.sections.filter(key=document.domain).update(status='pending', score=0, reviewed_at=None, reviewed_by=None)
             if application.status == 'approved':
                 application.status = 'awaiting_information'
@@ -366,13 +388,13 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
     def conditions(self, request, pk=None):
         application = self.get_object()
         if request.method == 'GET':
-            return Response(s.ConditionSerializer(application.conditions.all(), many=True).data)
+            return Response(s.ConditionSerializer(application.conditions.all(), many=True, context=self.context()).data)
         assert_reviewer(request.user, application)
         services.assert_state(application, services.REVIEWABLE)
         payload = s.ConditionSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
         condition = add_condition(application, payload.validated_data, request)
-        return Response(s.ConditionSerializer(condition).data, status=201)
+        return Response(s.ConditionSerializer(condition, context=self.context()).data, status=201)
 
     @extend_schema(request=s.DecisionSerializer, responses=s.ApplicationSerializer)
     @action(detail=True, methods=['post'])
@@ -404,6 +426,9 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
                         f'{application.company.organisation.name}: {application.rationale}',
                         to=(services.REVIEWERS,), exclude=request.user)
         services.sync_organisation_status(application, request.user)
+        if application.status == 'approved':
+            # Conditional approval is not full verification.
+            services.lifecycle_email(application, 'verified')
         return Response(self.get_serializer(application).data)
 
     @extend_schema(responses=s.SummarySerializer)
@@ -677,64 +702,120 @@ class RequestViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, AtomicVie
 
 
 class ConditionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, AtomicViewSet):
+    """One approval condition, the evidence submitted against it and its resolution.
+
+    Uploading evidence never clears a condition. The officer reviews the
+    evidence like any other document (verified or rejected) and then resolves
+    the condition explicitly, which is what lets full approval go ahead.
+    """
     queryset = m.ApprovalCondition.objects.none()
     serializer_class = s.ConditionSerializer
     filterset_fields = ['application']
-    parser_classes = [MultiPartParser]
 
     def get_queryset(self):
         return m.ApprovalCondition.objects.filter(application__company_id__in=company_ids(self.request.user))
 
-    @extend_schema(request=s.ConditionEvidenceUploadSerializer, responses={201: s.DocumentSerializer})
-    @action(detail=True, methods=['post'])
-    def evidence(self, request, pk=None):
+    def locked(self):
         condition = self.get_object()
         application = m.LogisticsApplication.objects.select_for_update().get(pk=condition.application_id)
+        return condition, application
+
+    @extend_schema(request=s.ConditionEvidenceUploadSerializer, responses={201: s.DocumentSerializer})
+    @action(detail=True, methods=['post'], parser_classes=[MultiPartParser])
+    def evidence(self, request, pk=None):
+        condition, application = self.locked()
         assert_editor(request.user, application.company)
-        services.assert_state(application, {'conditionally_approved', 'awaiting_information'})
+        services.assert_state(application, {'conditionally_approved', 'awaiting_information', 'under_review'})
         if condition.cleared_at:
             raise ConflictError('This condition has already been cleared.', code='condition_already_cleared')
-        payload = s.ConditionEvidenceUploadSerializer(data=request.data, context=self.context(application=application))
+        payload = s.ConditionEvidenceUploadSerializer(
+            data=request.data, context=self.context(application=application, condition=condition))
         payload.is_valid(raise_exception=True)
         data = payload.validated_data
-        previous = application.documents.filter(document_type=data['document_type'], is_current=True).first()
-        if previous:
-            changed = (
-                previous.domain != data['domain'] or
-                previous.service_scope != condition.service_scope or
-                previous.condition_id != condition.pk or
-                previous.vehicle_id is not None or
-                previous.driver_id is not None
-            )
-            if changed:
-                raise ConflictError('A condition evidence version must retain its domain, scope and linked condition.', code='document_identity_changed')
-            previous.is_current = False
-            previous.save(update_fields=['is_current'])
+        previous, inherited = services.supersede_for_condition(application, data, condition)
         document = payload.save(application=application, condition=condition, uploaded_by=request.user,
-                                service_scope=condition.service_scope,
                                 original_name=Path(data['file'].name).name,
+                                **inherited,
                                 **services.evidence_checks(application, data),
                                 version=previous.version + 1 if previous else 1)
-        application.sections.filter(key=document.domain).update(status='pending', score=0, reviewed_at=None, reviewed_by=None)
-        services.audit(request, application.company, 'condition_evidence_uploaded', condition_id=str(condition.pk), document_id=str(document.pk), version=document.version)
+        services.audit(request, application.company, 'condition_evidence_uploaded', condition_id=str(condition.pk),
+                       document_id=str(document.pk), version=document.version)
+        services.notify(
+            application.company, f'Condition evidence submitted: {condition.title}',
+            f'{application.company.organisation.name} uploaded {document.title} (v{document.version}) against the '
+            f'condition "{condition.title}". Review it on the Decision tab.',
+            to=services.review_audience(application), exclude=request.user,
+        )
         return Response(s.DocumentSerializer(document, context=self.context()).data, status=201)
+
+    @extend_schema(request=s.ConditionLinkSerializer, responses=s.ConditionSerializer)
+    @action(detail=True, methods=['post'], url_path='link-evidence')
+    def link_evidence(self, request, pk=None):
+        """Attach a document already in the register to this condition.
+
+        For evidence that arrived through the general upload or an
+        information request before conditions had their own upload.
+        """
+        condition, application = self.locked()
+        assert_reviewer(request.user, application)
+        services.assert_state(application, services.REVIEWABLE)
+        if condition.cleared_at:
+            raise ConflictError('This condition has already been cleared.', code='condition_already_cleared')
+        payload = s.ConditionLinkSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        document = application.documents.filter(pk=payload.validated_data['document'], is_current=True).first()
+        if document is None:
+            raise ConflictError('Choose a current document from this application.', code='document_not_current')
+        if document.condition_id and document.condition_id != condition.pk and not document.condition.cleared_at:
+            raise ConflictError('That document is evidence for another open condition.', code='document_linked_elsewhere')
+        document.condition = condition
+        document.save(update_fields=['condition', 'updated_at'])
+        services.audit(request, application.company, 'condition_evidence_linked', condition_id=str(condition.pk),
+                       document_id=str(document.pk), version=document.version)
+        return Response(self.get_serializer(condition).data)
 
     @extend_schema(request=s.ResolutionSerializer, responses=s.ConditionSerializer)
     @action(detail=True, methods=['post'])
-    def review(self, request, pk=None):
-        condition = self.get_object()
-        application = m.LogisticsApplication.objects.select_for_update().get(pk=condition.application_id)
+    def resolve(self, request, pk=None):
+        condition, application = self.locked()
         assert_reviewer(request.user, application)
         services.assert_state(application, services.REVIEWABLE)
+        if condition.cleared_at:
+            raise ConflictError('This condition has already been resolved.', code='condition_already_cleared')
         payload = s.ResolutionSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
-        documents = condition.documents.filter(is_current=True)
-        if condition.cleared_at or not documents.exists() or documents.exclude(status='verified').exists() or documents.filter(expires_on__lt=timezone.localdate()).exists():
-            raise ConflictError('An outstanding condition requires current verified evidence before clearance.')
+        documents = condition.current_evidence()
+        if not documents.exists():
+            raise ConflictError('Accept evidence for this condition before resolving it.', code='condition_evidence_missing')
+        if documents.exclude(status='verified').exists():
+            raise ConflictError('Every piece of evidence for this condition must be accepted first.', code='condition_evidence_unverified')
+        if documents.filter(expires_on__lt=timezone.localdate()).exists():
+            raise ConflictError('The evidence for this condition has expired.', code='condition_evidence_expired')
+        evidence = documents.order_by('-updated_at').first()
+        notes = payload.validated_data['notes']
         condition.cleared_at, condition.cleared_by = timezone.now(), request.user
-        condition.save(update_fields=['cleared_at', 'cleared_by', 'updated_at'])
-        services.audit(request, application.company, 'condition_cleared', condition_id=str(condition.pk), notes=payload.validated_data['notes'])
+        condition.resolution_notes = notes
+        condition.resolved_document, condition.resolved_version = evidence, evidence.version
+        condition.save(update_fields=['cleared_at', 'cleared_by', 'resolution_notes', 'resolved_document',
+                                      'resolved_version', 'updated_at'])
+        # The restriction this condition put on a service ends with it.
+        for restriction in m.ScopeRestriction.objects.filter(source_condition=condition, resolved_at__isnull=True):
+            restriction.resolved_at, restriction.resolved_by = condition.cleared_at, request.user
+            restriction.resolution_notes = f'Condition resolved: {notes}'
+            restriction.save(update_fields=['resolved_at', 'resolved_by', 'resolution_notes', 'updated_at'])
+            services.audit(request, application.company, 'restriction_resolved', restriction_id=str(restriction.pk),
+                           condition_id=str(condition.pk))
+        services.audit(request, application.company, 'condition_cleared', condition_id=str(condition.pk),
+                       notes=notes, document_id=str(evidence.pk), version=evidence.version)
+        services.notify(application.company, f'Condition resolved: {condition.title}', notes,
+                        to=(services.COMPANY,), exclude=request.user)
         return Response(self.get_serializer(condition).data)
+
+    @extend_schema(request=s.ResolutionSerializer, responses=s.ConditionSerializer, deprecated=True)
+    @action(detail=True, methods=['post'])
+    def review(self, request, pk=None):
+        """Older name for resolve, kept so existing clients keep working."""
+        return self.resolve(request, pk=pk)
 
 
 class RestrictionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin, AtomicViewSet):

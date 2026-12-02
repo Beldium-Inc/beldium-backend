@@ -500,4 +500,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "logistics.tasks.check_expiring_credentials",
         "schedule": 3600.0,
     },
+    # Application milestone emails that failed are retried without resending
+    # the ones already delivered (LC-02).
+    "retry-lifecycle-emails": {
+        "task": "common.retry_lifecycle_emails",
+        "schedule": 900.0,
+    },
 }

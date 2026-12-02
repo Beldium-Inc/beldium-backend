@@ -19,3 +19,16 @@ def notify_desk_of_application(application):
         ],
         log_extra={"application_id": str(application.id)},
     )
+
+
+def lifecycle_email(application, event):
+    """Log and send one application milestone email to the miner (LC-02)."""
+    from common import lifecycle
+
+    applicant = application.created_by
+    return lifecycle.record(
+        event, sector="mining", application=application, reference=application.reference,
+        organisation=application.organisation,
+        recipient=lifecycle.applicant_email(user=applicant, organisation=application.organisation),
+        link=lifecycle.portal_link(applicant, "/mining/dashboard", miner_path="/portal/application-record"),
+    )

@@ -34,7 +34,7 @@ from compliance.quality_sections import (
     QUALITY_DOCUMENTS, QUALITY_DOCUMENT_TITLES, QUALITY_ORGANISATION_TYPES, QUALITY_SECTIONS,
     is_quality_application, quality_section_serializer,
 )
-from compliance.workflow import require_review, transition
+from compliance.workflow import picked_up, require_review, transition
 from compliance.signatory import mismatch_message, names_match
 from common.exceptions import AppError, ConflictError
 from common.files import serve_stored_file
@@ -553,6 +553,7 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         if application.status != ApplicationStatus.ACTION_REQUIRED:
             transition(application, ApplicationStatus.ACTION_REQUIRED)
         record_account_event(request, "compliance.document_requested", application_id=str(application.id), organisation_id=str(application.organisation_id), document_id=str(document.id))
+        picked_up(application)
         self._sync_quality(application)
         return Response(RequestedDocumentSerializer(document).data, status=status.HTTP_201_CREATED)
 
@@ -574,6 +575,7 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         if document.status == "rejected" and application.status != ApplicationStatus.ACTION_REQUIRED:
             transition(application, ApplicationStatus.ACTION_REQUIRED)
         record_account_event(request, "compliance.document_reviewed", application_id=str(application.id), organisation_id=str(application.organisation_id), document_id=str(document.id), status=document.status)
+        picked_up(application)
         self._sync_quality(application)
         return Response(ComplianceDocumentSerializer(document, context={"request": request}).data)
 
