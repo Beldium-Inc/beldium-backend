@@ -96,7 +96,7 @@ aws rds describe-db-instances --region us-east-1 --db-instance-identifier beldiu
 ```
 
 ```bash
-aws s3api get-bucket-versioning --bucket "$(aws ssm get-parameter --region us-east-1 --name /beldium/production/AWS_STORAGE_BUCKET_NAME --query Parameter.Value --output text)"
+aws s3api get-bucket-versioning --bucket "$(aws ssm get-parameter --region us-east-1 --with-decryption --name /beldium/production/AWS_STORAGE_BUCKET_NAME --query Parameter.Value --output text)"
 ```
 
 `RetentionDays` must be above 0 (the guide says 14), `LatestRestorable`
