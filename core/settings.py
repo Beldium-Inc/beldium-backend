@@ -506,4 +506,14 @@ CELERY_BEAT_SCHEDULE = {
         "task": "common.retry_lifecycle_emails",
         "schedule": 900.0,
     },
+    # Direct uploads that were started but never finished (QC-02).
+    "clean-expired-uploads": {
+        "task": "compliance.clean_expired_uploads",
+        "schedule": 3600.0,
+    },
 }
+
+# Application documents go from the browser straight to S3 when files are
+# kept there (compliance/direct_uploads.py). Off means every upload goes
+# through the API as before.
+DIRECT_UPLOADS_ENABLED = str(config("DIRECT_UPLOADS_ENABLED", default="true")).strip().lower() in {"1", "true", "yes", "on"}

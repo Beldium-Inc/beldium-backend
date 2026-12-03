@@ -16,13 +16,15 @@ from pathlib import Path
 from accounts.audit import record_account_event
 from accounts.models import AccountAuditEvent
 from compliance.logistics_documents import LOGISTICS_DOCUMENT_CONDITIONS, LOGISTICS_DOCUMENT_TITLES, LOGISTICS_DOCUMENTS, is_logistics_application
-from compliance.models import ApprovalCondition, MessageReadReceipt, ApplicationMessage, ApplicationStatus, ComplianceApplication, ComplianceDocument, Personnel, REQUIRED_DOCUMENTS
+from compliance import direct_uploads
+from compliance.models import ApprovalCondition, MessageReadReceipt, ApplicationMessage, ApplicationStatus, ComplianceApplication, ComplianceDocument, PendingDocumentUpload, Personnel, REQUIRED_DOCUMENTS
 from compliance.permissions import IsApplicationMember
 from compliance.serializers import (
     ApplicationActivitySerializer,
     ApprovalConditionSerializer, ConditionEvidenceSerializer,
     ApplicationDecisionSerializer, ApplicationMessageSerializer, ComplianceApplicationSerializer,
-    ComplianceDocumentSerializer, ComplianceDocumentUploadSerializer, DocumentReviewSerializer, PersonnelSerializer,
+    ComplianceDocumentSerializer, ComplianceDocumentUploadSerializer, DirectUploadStartSerializer, DocumentReviewSerializer, PersonnelSerializer,
+    MAX_UPLOAD_SIZE,
     RequestedDocumentSerializer, application_progress,
     DashboardResponseSerializer,
     OrganisationSectionSerializer,
@@ -365,8 +367,26 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         application = self.get_object()
         if request.method == "GET":
             return Response(ComplianceDocumentSerializer(application.documents.all(), many=True, context={"request": request}).data)
-        self._assert_editor(application)
         document_type = request.data.get("document_type", "")
+        required, existing = self._document_target(application, document_type)
+        if "file" not in request.FILES:
+            raise AppError("A replacement file is required.", code="validation_error")
+        serializer = ComplianceDocumentUploadSerializer(existing, data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        title = required[document_type] if document_type in required else existing.title
+        document = serializer.save(application=application, title=title, status=ComplianceDocument.Status.SUBMITTED, review_notes="", reviewed_at=None, reviewed_by=None)
+        self._record(application, "document_uploaded", document_type=document.document_type, title=document.title)
+        self._sync_quality(application)
+        return Response(ComplianceDocumentSerializer(document, context={"request": request}).data, status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED)
+
+    def _document_target(self, application, document_type):
+        """Who may upload ``document_type`` now, and where it goes.
+
+        Shared by the multipart upload and the direct upload, so both refuse
+        the same things. Returns the sector's checklist and the existing
+        document of that type, if any.
+        """
+        self._assert_editor(application)
         # A verified Logistics account can still supply what the current
         # checklist asks for. Its verified evidence stays locked.
         if not (
@@ -375,8 +395,6 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
             and not application.documents.filter(document_type=document_type, status=ComplianceDocument.Status.VERIFIED).exists()
         ):
             self._assert_evidence_editable(application)
-        if "file" not in request.FILES:
-            raise AppError("A replacement file is required.", code="validation_error")
         if is_quality_application(application):
             required = QUALITY_DOCUMENT_TITLES
         elif is_logistics_application(application):
@@ -386,13 +404,97 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         existing = application.documents.filter(document_type=document_type).first()
         if document_type not in required and not existing:
             raise AppError("This document type has not been requested.", code="unknown_document_type")
-        serializer = ComplianceDocumentUploadSerializer(existing, data=request.data, context={"request": request})
+        return required, existing
+
+    @extend_schema(
+        request=DirectUploadStartSerializer,
+        responses={200: OpenApiTypes.OBJECT},
+        description=(
+            "Start a direct upload of a checklist or requested document (QC-02). "
+            "Returns mode \"direct\" with a presigned S3 POST (url and fields) valid for 15 minutes, "
+            "locked to one key, the declared content type and at most 10 MB. Post the file to S3 with "
+            "it, then call documents/uploads/{upload_id}/complete/. Returns mode \"server\" when files "
+            "are not kept in S3; then send the file to documents/ as multipart instead."
+        ),
+    )
+    @action(detail=True, methods=["post"], url_path="documents/uploads", url_name="start-document-upload", parser_classes=[JSONParser])
+    def start_document_upload(self, request, pk=None):
+        application = self.get_object()
+        serializer = DirectUploadStartSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        title = required[document_type] if document_type in required else existing.title
-        document = serializer.save(application=application, title=title, status=ComplianceDocument.Status.SUBMITTED, review_notes="", reviewed_at=None, reviewed_by=None)
+        data = serializer.validated_data
+        self._document_target(application, data["document_type"])
+        if not direct_uploads.enabled():
+            return Response({"mode": "server"})
+        key = direct_uploads.build_key(data["file_name"])
+        pending = PendingDocumentUpload.objects.create(
+            application=application,
+            document_type=data["document_type"],
+            key=key,
+            original_name=data["file_name"],
+            content_type=data["content_type"],
+            size=data["size"],
+            created_by=request.user,
+            expires_at=timezone.now() + direct_uploads.UPLOAD_WINDOW,
+        )
+        form = direct_uploads.presigned_post(key, data["content_type"], MAX_UPLOAD_SIZE)
+        return Response({
+            "mode": "direct",
+            "upload_id": str(pending.id),
+            "url": form["url"],
+            "fields": form["fields"],
+            "expires_at": pending.expires_at,
+            "max_size": MAX_UPLOAD_SIZE,
+        })
+
+    @extend_schema(
+        request=None,
+        responses={200: ComplianceDocumentSerializer, 201: ComplianceDocumentSerializer},
+        parameters=[OpenApiParameter("upload_id", OpenApiTypes.UUID, OpenApiParameter.PATH)],
+        description=(
+            "Finish a direct upload: the API checks the stored file and attaches it to the application. "
+            "Calling it again for a finished upload returns the same document."
+        ),
+    )
+    @action(
+        detail=True, methods=["post"], url_path=r"documents/uploads/(?P<upload_id>[^/.]+)/complete",
+        url_name="complete-document-upload", parser_classes=[JSONParser],
+    )
+    def complete_document_upload(self, request, pk=None, upload_id=None):
+        application = self.get_object()
+        pending = application.pending_uploads.filter(id=upload_id).select_for_update().first()
+        if not pending:
+            raise AppError("Upload not found.", code="not_found", status_code=404)
+        # Only the person who started it may finish it.
+        if pending.created_by_id != request.user.id:
+            raise PermissionDenied("This upload was started by someone else.")
+        if pending.completed_at:
+            if pending.document is None:
+                raise AppError("Upload not found.", code="not_found", status_code=404)
+            return Response(ComplianceDocumentSerializer(pending.document, context={"request": request}).data)
+        required, existing = self._document_target(application, pending.document_type)
+        try:
+            direct_uploads.check_stored_file(pending, MAX_UPLOAD_SIZE)
+        except direct_uploads.UploadProblem as problem:
+            raise AppError(str(problem), code=problem.code)
+        title = required[pending.document_type] if pending.document_type in required else existing.title
+        document = existing or ComplianceDocument(application=application, document_type=pending.document_type)
+        document.file.name = pending.key
+        document.title = title
+        document.status = ComplianceDocument.Status.SUBMITTED
+        document.review_notes = ""
+        document.reviewed_at = None
+        document.reviewed_by = None
+        document.save()
+        pending.completed_at = timezone.now()
+        pending.document = document
+        pending.save(update_fields=["completed_at", "document", "updated_at"])
         self._record(application, "document_uploaded", document_type=document.document_type, title=document.title)
         self._sync_quality(application)
-        return Response(ComplianceDocumentSerializer(document, context={"request": request}).data, status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED)
+        return Response(
+            ComplianceDocumentSerializer(document, context={"request": request}).data,
+            status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED,
+        )
 
     def _serve(self, stored_file, filename):
         """Stream a stored file; see common.files.serve_stored_file."""
