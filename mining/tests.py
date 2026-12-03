@@ -353,6 +353,31 @@ class UploadDownloadTests(MiningTestCase):
         response = self.client.get(download_url)
         self.assertEqual(response.status_code, 404)
 
+    def test_photo_evidence_upload_with_pillow_13(self):
+        from io import BytesIO
+
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from PIL import Image
+
+        from mining.models import Evidence
+
+        photo = BytesIO()
+        Image.new("RGB", (8, 8), color=(20, 80, 120)).save(photo, format="JPEG")
+        self.client.force_authenticate(self.miner)
+        url = reverse("mining-site-section-evidence", args=[self.site.id, SectionKey.CORPORATE])
+        response = self.client.post(url, {
+            "name": "Site photo", "kind": "image",
+            "file": SimpleUploadedFile("site-photo.jpg", photo.getvalue(), content_type="image/jpeg"),
+        }, format="multipart")
+        self.assertEqual(response.status_code, 201, response.data)
+        evidence = Evidence.objects.get(pk=response.data["id"])
+        with evidence.file.open("rb") as saved_photo:
+            with Image.open(saved_photo) as image:
+                image.verify()
+        self.assertEqual(self.client.get(reverse(
+            "mining-site-download-evidence", args=[self.site.id, evidence.id]
+        )).status_code, 200)
+
     def test_licence_upload_and_download_round_trip(self):
         self.client.force_authenticate(self.miner)
         response = self.client.post(reverse("mining-licence-list"), {
