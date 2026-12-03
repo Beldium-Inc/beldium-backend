@@ -1,0 +1,63 @@
+"""Which Beldium workspace an account email speaks for.
+
+Every sector has its own name for its workspace. An email that names the
+wrong one (an invitation to a Quality & Control team headed "Beldium Mining
+Compliance") confuses the person and looks like phishing, so the name comes
+from the stored organisation or account, never from a fixed string.
+"""
+from email.utils import formataddr, parseaddr
+
+from django.conf import settings
+
+BRANDS = {
+    "mining": "Beldium Mining Compliance",
+    "processing": "Beldium Processing Compliance",
+    "export": "Beldium Export Compliance",
+    "quality": "Beldium Quality & Control",
+    "warehousing": "Beldium Warehousing Compliance",
+    "logistics": "Beldium Logistics Compliance",
+    "marketplace": "Beldium Marketplace Compliance",
+}
+# Used when no sector is known yet, for example a verification code sent
+# before the person has chosen or joined anything. Never guesses a sector.
+NEUTRAL_BRAND = "Beldium"
+
+_PORTAL_SECTOR = {"miner": "mining", "logistics": "logistics"}
+
+
+def brand_for_sector(sector):
+    return BRANDS.get(sector or "", NEUTRAL_BRAND)
+
+
+def sector_for_user(user):
+    """The sector an account works in: its organisation's, else its portal's, else ""."""
+    from organisations.models import OrganisationMembership
+    from organisations.rights import organisation_sector
+
+    if user is None:
+        return ""
+    memberships = OrganisationMembership.objects.filter(user=user, is_active=True).select_related("organisation")
+    for membership in memberships.order_by("created_at"):
+        sector = organisation_sector(membership.organisation)
+        if sector:
+            return sector
+    return _PORTAL_SECTOR.get(getattr(user, "portal", "") or "", "")
+
+
+def brand_for_user(user):
+    return brand_for_sector(sector_for_user(user))
+
+
+def sector_portal_url(sector):
+    """Where an invited person should open the link: the sector's own site when it has one."""
+    if sector == "quality" and getattr(settings, "QUALITY_PORTAL_URL", ""):
+        return settings.QUALITY_PORTAL_URL
+    return settings.FRONTEND_URL
+
+
+def sender_for(brand):
+    """DEFAULT_FROM_EMAIL with the sector's name as the display name."""
+    _, address = parseaddr(settings.DEFAULT_FROM_EMAIL)
+    if not address or not brand:
+        return settings.DEFAULT_FROM_EMAIL
+    return formataddr((brand, address))

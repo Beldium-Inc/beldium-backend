@@ -21,6 +21,32 @@ TRANSITIONS = {
 }
 
 
+def lifecycle_email(application, event):
+    """Log and send one milestone email to a compliance partner applicant (LC-02)."""
+    from common import lifecycle
+
+    representative = application.representative or {}
+    contact = representative.get("official_email") or (representative.get("data") or {}).get("official_email") or ""
+    sector = application.sector or "compliance"
+    label = f"{lifecycle.SECTOR_LABELS.get(sector, sector)} compliance partner" if application.sector else "compliance partner"
+    return lifecycle.record(
+        event, sector=sector, application=application, reference=application.reference,
+        organisation=application.organisation,
+        recipient=lifecycle.applicant_email(contact=contact, user=application.created_by,
+                                            organisation=application.organisation),
+        link=lifecycle.portal_link(application.created_by, "/onboarding/dashboard"),
+        cycle=lifecycle.cycle_of(application.submitted_at),
+        when=application.reviewed_at if event == lifecycle.VERIFIED else None,
+        label=label,
+    )
+
+
+def picked_up(application):
+    """The first staff review action on a submitted application is the pick-up."""
+    if application.submitted_at:
+        lifecycle_email(application, "picked_up")
+
+
 def require_review(application):
     if application.status not in REVIEW_STATES:
         raise ConflictError("The application is not open for review.", code="application_not_under_review")
@@ -40,3 +66,11 @@ def transition(application, target, *, reviewer=None):
     organisation.rejection_reason = application.review_notes if target == S.REJECTED else ""
     organisation.submitted_at = application.submitted_at
     organisation.save(update_fields=["verification_status", "verified_at", "verified_by", "rejection_reason", "submitted_at", "updated_at"])
+    if target == S.UNDER_REVIEW and application.submitted_at:
+        lifecycle_email(application, "submitted")
+    if target in {S.ACTION_REQUIRED, S.CONDITIONALLY_APPROVED, S.VERIFIED, S.REJECTED}:
+        picked_up(application)
+    if target == S.VERIFIED:
+        # Every route to full verification passes here, including a decision
+        # carried back from the quality desk. Conditional approval does not.
+        lifecycle_email(application, "verified")

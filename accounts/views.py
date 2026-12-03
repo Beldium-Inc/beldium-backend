@@ -13,6 +13,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from accounts.models import AccountAuditEvent, SocialIdentity, User
 from accounts.portal import portal_for_request
+from organisations import desk_alerts
 from accounts.serializers import (
     AccountAuditEventSerializer,
     ChangeEmailConfirmSerializer,
@@ -28,7 +29,11 @@ from accounts.serializers import (
     PhoneVerificationRequestSerializer,
     PhoneVerificationConfirmSerializer,
     SocialLoginSerializer,
+    MfaCodeSerializer,
+    MfaDisableSerializer,
+    MfaVerifySerializer,
 )
+from accounts import mfa
 from accounts.services import (
     blacklist_user_refresh_tokens,
     confirm_email_change,
@@ -44,6 +49,7 @@ from accounts.services import (
 from accounts.throttles import (
     LoginEmailThrottle,
     LoginThrottle,
+    MfaVerifyThrottle,
     RegistrationThrottle,
     SensitiveActionThrottle,
     SocialAuthThrottle,
@@ -54,6 +60,13 @@ from accounts.throttles import (
 from common.exceptions import AppError
 from accounts.audit import record_account_event
 from accounts.social import verify_social_token
+from accounts.refresh_cookie import (
+    attach_refresh_cookie,
+    clear_refresh_cookie,
+    cookie_refresh_token,
+    refresh_without_access,
+    set_refresh_cookie,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,28 +110,69 @@ class VerifiedTokenObtainPairView(TokenObtainPairView):
         except Exception:
             record_account_event(request, "account.login_failed", actor=user)
             raise
-        record_account_event(request, "account.login_succeeded", actor=user)
-        return response
+        if response.data.get("mfa_required"):
+            record_account_event(request, "account.login_mfa_challenged", actor=user)
+        else:
+            record_account_event(request, "account.login_succeeded", actor=user)
+        return attach_refresh_cookie(response)
 
 
 class ThrottledTokenRefreshView(TokenRefreshView):
-    """Refresh mints access tokens, so it needs a ceiling like any other credential endpoint."""
+    """Swap a refresh token for a new access token.
+
+    The refresh token comes from the body, as before, or from the HttpOnly
+    cookie (G9). A caller presenting an access token must own the refresh
+    token. Without a live access token the call works only for the partner
+    field roles (Sampler, Inspector, Logistics), whose phones sit idle in the
+    field. A cookie token issued within the access token lifetime also works
+    without one, so a page reload (the frontend keeps the access token in
+    memory only) does not sign anyone out. The cookie is rotated on every
+    refresh, so for everyone else an idle session still ends when the access
+    token lifetime passes with no activity. A refresh token read from the cookie is rotated: the old one is
+    revoked and the new one goes back into the cookie.
+    """
 
     authentication_classes = [JWTAuthentication]
-    permission_classes = [IsAuthenticated]
+    permission_classes = [AllowAny]
     throttle_classes = [TokenRefreshThrottle]
 
     def post(self, request, *args, **kwargs):
-        refresh_token = request.data.get("refresh")
+        body_token = request.data.get("refresh")
+        from_cookie = not body_token
+        refresh_token = body_token or cookie_refresh_token(request)
         if not refresh_token:
             raise AppError("Refresh token is required.", code="refresh_token_required")
+        if from_cookie and not portal_for_request(request):
+            # The cookie is sent by the browser on its own, so only the
+            # Beldium apps' own origins may use it.
+            raise AppError("Invalid or expired refresh token.", code="invalid_refresh_token", status_code=401)
         try:
             token = RefreshToken(refresh_token)
         except TokenError as exc:
             raise AppError("Invalid or expired refresh token.", code="invalid_refresh_token", status_code=401) from exc
-        if str(token.get(api_settings.USER_ID_CLAIM)) != str(request.user.pk):
+        owner_id = str(token.get(api_settings.USER_ID_CLAIM))
+        if request.user and request.user.is_authenticated:
+            if owner_id != str(request.user.pk):
+                raise AppError("Invalid or expired refresh token.", code="invalid_refresh_token", status_code=401)
+        else:
+            owner = User.objects.filter(pk=owner_id, is_active=True).first()
+            if owner is None or not refresh_without_access(owner, token, from_cookie=from_cookie):
+                raise AppError(
+                    "Authentication credentials were not provided.", code="not_authenticated", status_code=401,
+                )
+        if not from_cookie:
+            return Response({"access": str(token.access_token)}, status=status.HTTP_200_OK)
+        user = User.objects.filter(pk=owner_id, is_active=True).first()
+        if user is None:
             raise AppError("Invalid or expired refresh token.", code="invalid_refresh_token", status_code=401)
-        return Response({"access": str(token.access_token)}, status=status.HTTP_200_OK)
+        try:
+            token.blacklist()
+        except TokenError as exc:
+            raise AppError("Invalid or expired refresh token.", code="invalid_refresh_token", status_code=401) from exc
+        fresh = RefreshToken.for_user(user)
+        response = Response({"access": str(fresh.access_token)}, status=status.HTTP_200_OK)
+        set_refresh_cookie(response, str(fresh))
+        return response
 
 
 class ResendVerificationView(generics.GenericAPIView):
@@ -175,14 +229,17 @@ class VerifyEmailView(generics.GenericAPIView):
         else:
             user.portal = portal
             user.save(update_fields=["portal"])
-        refresh = RefreshToken.for_user(user)
         record_account_event(request, "account.email_verified", actor=user)
         transaction.on_commit(lambda: enqueue_account_email("send_welcome_email", str(user.id)))
-        return Response({
+        # A miner or logistics operator only counts as signed up once their
+        # email is verified; that is when their sector's desk hears of them.
+        transaction.on_commit(lambda: desk_alerts.notify_desk_of_signup(user))
+        refresh = RefreshToken.for_user(user)
+        return attach_refresh_cookie(Response({
             "message": "Email verified successfully.",
             "access": str(refresh.access_token),
             "refresh": str(refresh),
-        }, status=status.HTTP_200_OK)
+        }, status=status.HTTP_200_OK))
 
 
 class PasswordResetRequestView(generics.GenericAPIView):
@@ -264,12 +321,12 @@ class ChangeEmailConfirmView(generics.GenericAPIView):
         # just changed the identity that recovers it. Reissue here so the
         # caller who did the change stays signed in.
         refresh = RefreshToken.for_user(user)
-        return Response({
+        return attach_refresh_cookie(Response({
             "message": "Email address changed successfully.",
             "email": user.email,
             "access": str(refresh.access_token),
             "refresh": str(refresh),
-        })
+        }))
 
 
 class LogoutView(generics.GenericAPIView):
@@ -278,8 +335,11 @@ class LogoutView(generics.GenericAPIView):
     def post(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        raw = serializer.validated_data.get("refresh") or cookie_refresh_token(request)
+        if not raw:
+            raise AppError("Refresh token is required.", code="refresh_token_required")
         try:
-            token = RefreshToken(serializer.validated_data["refresh"])
+            token = RefreshToken(raw)
         except TokenError as exc:
             raise AppError("Invalid or expired refresh token.", code="invalid_refresh_token") from exc
         # Without this check the endpoint revokes any well-formed token that is
@@ -290,7 +350,7 @@ class LogoutView(generics.GenericAPIView):
             raise AppError("Invalid or expired refresh token.", code="invalid_refresh_token")
         token.blacklist()
         record_account_event(request, "account.logged_out")
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return clear_refresh_cookie(Response(status=status.HTTP_204_NO_CONTENT))
 
 
 class AccountAuditListView(generics.ListAPIView):
@@ -384,3 +444,96 @@ class SocialLinkView(generics.GenericAPIView):
         SocialIdentity.objects.get_or_create(user=request.user, provider=provider, subject=identity["subject"])
         record_account_event(request, "account.social_identity_linked", provider=provider)
         return Response({"message": f"{provider.title()} account linked successfully."})
+
+
+# --- two-step sign-in with an authenticator app ------------------------------
+
+class MfaStatusView(generics.GenericAPIView):
+    """Whether two-step sign-in is on, and how many backup codes are left."""
+
+    def get(self, request):
+        return Response(mfa.status_for(request.user))
+
+
+class MfaSetupView(generics.GenericAPIView):
+    """Start (or restart) pairing: returns the secret and the otpauth:// link for the QR code."""
+
+    throttle_classes = [SensitiveActionThrottle]
+
+    def post(self, request):
+        return Response(mfa.start_setup(request.user))
+
+
+class MfaConfirmView(generics.GenericAPIView):
+    """Finish pairing with a code from the app. Returns the backup codes, once."""
+
+    serializer_class = MfaCodeSerializer
+    throttle_classes = [SensitiveActionThrottle]
+
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        codes = mfa.confirm_setup(request.user, serializer.validated_data["code"])
+        record_account_event(request, "account.mfa_enabled")
+        return Response({"enabled": True, "backup_codes": codes})
+
+
+class MfaDisableView(generics.GenericAPIView):
+    """Turn two-step sign-in off. Needs the password and a current code."""
+
+    serializer_class = MfaDisableSerializer
+    throttle_classes = [SensitiveActionThrottle]
+
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if not request.user.check_password(serializer.validated_data["password"]):
+            raise AppError("That password is not right.", code="invalid_password", status_code=400)
+        if mfa.is_required(request.user):
+            raise AppError(
+                "Your role needs two-step sign-in, so it cannot be turned off.",
+                code="second_factor_required", status_code=409,
+            )
+        mfa.disable(request.user, serializer.validated_data["code"])
+        record_account_event(request, "account.mfa_disabled")
+        return Response({"enabled": False})
+
+
+class MfaBackupCodesView(generics.GenericAPIView):
+    """Replace the backup codes. The old ones stop working."""
+
+    serializer_class = MfaCodeSerializer
+    throttle_classes = [SensitiveActionThrottle]
+
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        codes = mfa.regenerate_backup_codes(request.user, serializer.validated_data["code"])
+        record_account_event(request, "account.mfa_backup_codes_regenerated")
+        return Response({"backup_codes": codes})
+
+
+class MfaVerifyView(generics.GenericAPIView):
+    """Second sign-in step: the challenge from /auth/token/ plus a code, for the token pair."""
+
+    serializer_class = MfaVerifySerializer
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [MfaVerifyThrottle]
+
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = mfa.user_for_challenge(serializer.validated_data["mfa_token"], portal_for_request(request))
+        device = mfa.confirmed_device(user)
+        if device is None:
+            # Two-step sign-in was turned off between the two steps.
+            raise AppError("Sign in again.", code="mfa_challenge_invalid", status_code=401)
+        try:
+            method = mfa.verify(device, serializer.validated_data["code"])
+        except AppError:
+            record_account_event(request, "account.login_mfa_failed", actor=user)
+            raise
+        refresh = RefreshToken.for_user(user)
+        record_account_event(request, "account.login_succeeded", actor=user, second_step=method)
+        return attach_refresh_cookie(Response({"refresh": str(refresh), "access": str(refresh.access_token)}))

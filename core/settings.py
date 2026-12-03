@@ -1,3 +1,4 @@
+import sys
 from datetime import timedelta
 from pathlib import Path
 
@@ -46,7 +47,7 @@ DEBUG = str(config("DEBUG", default="false")).strip().lower() in {"1", "true", "
 if DEBUG and DEPLOYED:
     raise ImproperlyConfigured(f"DEBUG must be off when ENVIRONMENT={ENVIRONMENT}.")
 ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="localhost,127.0.0.1, api.beldium.com, compliance.beldium.com, miners.beldium.com, logistics.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
-CSRF_TRUSTED_ORIGINS = config("CSRF_TRUSTED_ORIGINS", default="https://qac.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
+CSRF_TRUSTED_ORIGINS = config("CSRF_TRUSTED_ORIGINS", default="https://qualitycontrol.beldium.com,https://qac.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
 # The ECS Express Mode service URL (e.g. "xxxx.ecs.us-east-1.on.aws") is only
 # known once the service exists, so it is added separately from ALLOWED_HOSTS
 # and can be set after the first deploy. Optional: api.beldium.com works
@@ -60,7 +61,7 @@ if ECS_SERVICE_HOST:
 RENDER_EXTERNAL_HOSTNAME = config("RENDER_EXTERNAL_HOSTNAME", default="")
 if RENDER_EXTERNAL_HOSTNAME:
     ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
-CORS_ALLOWED_ORIGINS = config("CORS_ALLOWED_ORIGINS", default="http://localhost:8080,http://localhost:3000,http://localhost:5173,http://localhost:5175, https://api.beldium.com, https://compliance.beldium.com, https://miners.beldium.com, https://logistics.beldium.com, https://qac.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
+CORS_ALLOWED_ORIGINS = config("CORS_ALLOWED_ORIGINS", default="http://localhost:8080,http://localhost:3000,http://localhost:5173,http://localhost:5175, https://api.beldium.com, https://compliance.beldium.com, https://miners.beldium.com, https://logistics.beldium.com, https://qualitycontrol.beldium.com, https://qac.beldium.com, http://qualitycontrol.localhost:8080", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
 CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 
 # Which frontend origin maps to which account portal (accounts.models.User.Portal).
@@ -70,7 +71,7 @@ CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 # See accounts/portal.py:portal_for_origin.
 COMPLIANCE_PORTAL_ORIGINS = config(
     "COMPLIANCE_PORTAL_ORIGINS",
-    default="https://compliance.beldium.com,https://qac.beldium.com,http://localhost:8080,http://localhost:3000,http://localhost:5173",
+    default="https://compliance.beldium.com,https://qualitycontrol.beldium.com,https://qac.beldium.com,http://localhost:8080,http://qualitycontrol.localhost:8080,http://localhost:3000,http://localhost:5173",
     cast=lambda value: [x.strip() for x in value.split(",") if x.strip()],
 )
 MINER_PORTAL_ORIGINS = config(
@@ -82,6 +83,18 @@ LOGISTICS_PORTAL_ORIGINS = config(
     "LOGISTICS_PORTAL_ORIGINS",
     default="https://logistics.beldium.com,http://localhost:5175",
     cast=lambda value: [x.strip() for x in value.split(",") if x.strip()],
+)
+
+# Where the onboarding options send a mining or logistics company to
+# register (BE-O1). Their own portals take the company's sites, fleet and
+# drivers, so the options screen links out to them.
+MINER_PORTAL_URL = config("MINER_PORTAL_URL", default=MINER_PORTAL_ORIGINS[0] if MINER_PORTAL_ORIGINS else "")
+LOGISTICS_PORTAL_URL = config("LOGISTICS_PORTAL_URL", default=LOGISTICS_PORTAL_ORIGINS[0] if LOGISTICS_PORTAL_ORIGINS else "")
+# The Quality & Control site. Invitation links to a Q&C organisation open here,
+# because the sign-up screen takes its sector from the site's host name.
+QUALITY_PORTAL_URL = config(
+    "QUALITY_PORTAL_URL",
+    default="https://qualitycontrol.beldium.com" if DEPLOYED else "http://qualitycontrol.localhost:8080",
 )
 
 if DEPLOYED:
@@ -108,6 +121,7 @@ INSTALLED_APPS = [
     "common",
     "accounts",
     "organisations",
+    "onboarding",
     "compliance",
     "processing",
     "logistics",
@@ -119,6 +133,8 @@ INSTALLED_APPS = [
     "finance",
     "ecosystem",
     "careers",
+    "vault",
+    "governance",
 ]
 
 MIDDLEWARE = [
@@ -180,7 +196,16 @@ elif config("DB_ENGINE", default="sqlite") == "postgresql":
         "PORT": config("DB_PORT", default="5432"),
     }}
 else:
-    DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
+    # Local development and tests only. A write after a read in one
+    # transaction (for example the audit entry written when the audit log is
+    # read) fails at once on SQLite if another request writes at the same
+    # time. IMMEDIATE takes the write lock when the transaction starts, and the
+    # timeout lets the second request wait its turn instead of failing.
+    DATABASES = {"default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": BASE_DIR / "db.sqlite3",
+        "OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 20},
+    }}
 
 # Old backend's database, read-only source for the one-time `import_legacy_users`
 # credential carry-over (see accounts/management/commands/import_legacy_users.py).
@@ -195,6 +220,11 @@ DELETE_TEST_USER_EMAILS = config("DELETE_TEST_USER_EMAILS", default="")
 # bootstrap_admin.py) — the only way to get one without Render shell access.
 ADMIN_EMAIL = config("ADMIN_EMAIL", default="")
 ADMIN_BOOTSTRAP_SECRET = config("ADMIN_BOOTSTRAP_SECRET", default="")
+
+# Tests only: MD5 is far faster than the default PBKDF2 hasher, and the suite
+# creates many users. Every other command, and production, keeps the default.
+if sys.argv[1:2] == ["test"]:
+    PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -246,6 +276,24 @@ CAREERS_NOTIFY_EMAIL = config("CAREERS_NOTIFY_EMAIL", default="support@beldium.c
 # out of the box in Nigeria without registering a custom sender ID first.
 TERMII_API_KEY = config("TERMII_API_KEY", default="")
 TERMII_SENDER_ID = config("TERMII_SENDER_ID", default="N-Alert")
+# SMS goes out only when this is on and TERMII_API_KEY is set (common/sms.py).
+# Off until the Termii sender ID is approved.
+SMS_ENABLED = config("SMS_ENABLED", default=False, cast=bool)
+# Two-step sign-in required for internal and partner Q&C roles (accounts/mfa.py
+# is_required). Off until the people affected have been told to set up the
+# app; when on, Q&C refuses them until they have.
+SECOND_FACTOR_ENFORCED = config("SECOND_FACTOR_ENFORCED", default=False, cast=bool)
+# The refresh token also travels in an HttpOnly cookie (accounts/refresh_cookie.py).
+# The body copy stays while the frontend moves over to the cookie.
+# TODO(Emmanuel): set REFRESH_TOKEN_IN_BODY off once E13 ships.
+REFRESH_TOKEN_IN_BODY = config("REFRESH_TOKEN_IN_BODY", default=True, cast=bool)
+REFRESH_COOKIE_NAME = "beldium_refresh"
+# The browser sends the cookie on credentialed calls from the portals.
+CORS_ALLOW_CREDENTIALS = True
+# Upload scanning (common/scanning.py). Empty means no scanner: uploads are
+# marked scan pending, never clean.
+CLAMAV_HOST = config("CLAMAV_HOST", default="")
+CLAMAV_PORT = config("CLAMAV_PORT", default=3310, cast=int)
 GOOGLE_OAUTH_CLIENT_ID = config("GOOGLE_OAUTH_CLIENT_ID", default="")
 MICROSOFT_OAUTH_CLIENT_ID = config("MICROSOFT_OAUTH_CLIENT_ID", default="")
 MICROSOFT_OAUTH_TENANT_ID = config("MICROSOFT_OAUTH_TENANT_ID", default="common")
@@ -313,8 +361,11 @@ REST_FRAMEWORK = {
         "social_auth": "20/10m",
         "login": "10/15m",
         "login_email": "20/1h",
+        "mfa_verify": "20/10m",
         "token_refresh": "120/1h",
         "sensitive_action": "10/1h",
+        # Looking up or using an organisation join code.
+        "join_code": "30/1h",
         # The careers forms are public. A partner application is one create,
         # up to fourteen document uploads, then a submit.
         "careers_submit": "20/1h",
@@ -455,4 +506,20 @@ CELERY_BEAT_SCHEDULE = {
         "task": "logistics.tasks.check_expiring_credentials",
         "schedule": 3600.0,
     },
+    # Application milestone emails that failed are retried without resending
+    # the ones already delivered (LC-02).
+    "retry-lifecycle-emails": {
+        "task": "common.retry_lifecycle_emails",
+        "schedule": 900.0,
+    },
+    # Direct uploads that were started but never finished (QC-02).
+    "clean-expired-uploads": {
+        "task": "compliance.clean_expired_uploads",
+        "schedule": 3600.0,
+    },
 }
+
+# Application documents go from the browser straight to S3 when files are
+# kept there (compliance/direct_uploads.py). Off means every upload goes
+# through the API as before.
+DIRECT_UPLOADS_ENABLED = str(config("DIRECT_UPLOADS_ENABLED", default="true")).strip().lower() in {"1", "true", "yes", "on"}

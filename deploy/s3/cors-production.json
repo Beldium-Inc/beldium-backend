@@ -1,0 +1,20 @@
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": [
+        "https://compliance.beldium.com",
+        "https://miners.beldium.com",
+        "https://logistics.beldium.com",
+        "https://qac.beldium.com",
+        "https://qualitycontrol.beldium.com"
+      ],
+      "AllowedMethods": [
+        "POST"
+      ],
+      "AllowedHeaders": [
+        "*"
+      ],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}

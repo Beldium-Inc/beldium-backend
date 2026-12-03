@@ -15,6 +15,7 @@ from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
 from rest_framework.exceptions import MethodNotAllowed, PermissionDenied
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -86,10 +87,31 @@ from processing.serializers import (
     ProcessingSectionReviewSerializer,
     TraceabilityRunSerializer,
 )
+from organisations.rights import build_me
 
 # Stages an applicant may still edit their own submission in. Once the desk has
 # taken a decision, corrections go through a new information request.
 EDITABLE_STAGES = {ApplicationStage.NEW, ApplicationStage.AWAITING_INFO}
+
+
+def lifecycle_email(application, event):
+    """Log and send one application milestone email to the processor (LC-02).
+
+    Processing has no claim step, so the first formal reviewer action on a
+    submitted application (a section verdict, an inspection request or a
+    decision) is the pick-up. Later actions find it already logged.
+    """
+    from common import lifecycle
+
+    if event == lifecycle.PICKED_UP and not application.submitted_on:
+        return None
+    return lifecycle.record(
+        event, sector="processing", application=application, reference=application.reference,
+        organisation=application.organisation,
+        recipient=lifecycle.applicant_email(user=application.created_by, organisation=application.organisation),
+        link=lifecycle.portal_link(application.created_by, "/processing/application"),
+        when=application.decided_at if event == lifecycle.VERIFIED else None,
+    )
 
 DECISION_STATUS = {
     ApplicationDecision.APPROVED: ProcessorStatus.APPROVED,
@@ -356,6 +378,7 @@ class ProcessingApplicationViewSet(ProcessingViewSetMixin, viewsets.ModelViewSet
             self._set_stage(application, ApplicationStage.IN_REVIEW)
 
         self.record("section_reviewed", target=f"{application.reference} · {SectionKey(key).label}", detail=f"Marked {section.get_review_state_display().lower()}.", application_id=str(application.id), section=key, review_state=section.review_state)
+        lifecycle_email(application, "picked_up")
         return Response(ApplicationSectionSerializer(section, context={"request": request}).data)
 
     def _set_stage(self, application, stage):
@@ -445,6 +468,7 @@ class ProcessingApplicationViewSet(ProcessingViewSetMixin, viewsets.ModelViewSet
         application.submitted_on = application.submitted_on or timezone.localdate()
         application.save(update_fields=["stage", "submitted_on", "updated_at"])
         self.record("application_submitted", target=application.reference, detail=f"{application.company} submitted for review.", application_id=str(application.id))
+        lifecycle_email(application, "submitted")
         return Response(ProcessingApplicationDetailSerializer(application, context={"request": request}).data)
 
     @extend_schema(request=InspectionRequestSerializer, responses={201: InspectionSerializer})
@@ -469,6 +493,7 @@ class ProcessingApplicationViewSet(ProcessingViewSetMixin, viewsets.ModelViewSet
             requested_by=request.user,
         )
         self._set_stage(application, ApplicationStage.INSPECTION)
+        lifecycle_email(application, "picked_up")
         self.record("inspection_requested", target=f"{application.reference} · {inspection.reference}", detail=serializer.validated_data.get("note") or "Physical inspection requested.", application_id=str(application.id), inspection_id=str(inspection.id))
         return Response(InspectionSerializer(inspection).data, status=status.HTTP_201_CREATED)
 
@@ -491,6 +516,7 @@ class ProcessingApplicationViewSet(ProcessingViewSetMixin, viewsets.ModelViewSet
             application.decision_note = serializer.validated_data.get("note", "")
             application.save(update_fields=["stage", "decision_note", "updated_at"])
             self.record("information_requested", target=application.reference, detail=application.decision_note or "Further information requested.", application_id=str(application.id))
+            lifecycle_email(application, "picked_up")
             return Response(ProcessingApplicationDetailSerializer(application, context={"request": request}).data)
 
         if decision == ApplicationDecision.APPROVED:
@@ -517,6 +543,10 @@ class ProcessingApplicationViewSet(ProcessingViewSetMixin, viewsets.ModelViewSet
             processor.save(update_fields=["status", "compliance_score", "updated_at"])
 
         self.record("application_decided", target=application.reference, detail=f"{application.get_decision_display()}. {application.decision_note}".strip(), application_id=str(application.id), decision=decision)
+        lifecycle_email(application, "picked_up")
+        if decision == ApplicationDecision.APPROVED:
+            # Conditional approval is not full verification.
+            lifecycle_email(application, "verified")
         return Response(ProcessingApplicationDetailSerializer(application, context={"request": request}).data)
 
     @extend_schema(responses=ProcessingAuditEventSerializer(many=True))
@@ -935,6 +965,18 @@ class ProcessingAuditViewSet(ProcessingViewSetMixin, viewsets.ReadOnlyModelViewS
     ordering = ["-created_at"]
     ordering_fields = ["created_at"]
 
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        # Decision 8: the Beldium Admin role has no access to any audit log.
+        from quality.permissions import admin_only
+
+        if admin_only(request.user):
+            from common.exceptions import AppError
+
+            raise AppError(
+                "Your role does not have access to the audit log.", code="audit_log_closed", status_code=403,
+            )
+
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return self.queryset
@@ -1191,8 +1233,11 @@ class ProcessingCapabilityView(APIView):
     than against a stored preference.
     """
 
-    permission_classes = [IsProcessingParticipant]
+    # Open to any signed in caller (BE-O6): a pending or suspended member
+    # needs to learn that from here too. Without an audience the capability
+    # fields are all false and build_me gives no rights.
+    permission_classes = [IsAuthenticated]
 
     @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request):
-        return Response(capabilities(request.user))
+        return Response({**build_me(request.user, "processing"), **capabilities(request.user)})

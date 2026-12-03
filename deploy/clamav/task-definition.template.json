@@ -1,0 +1,32 @@
+{
+  "family": "beldium-__ENV__-clamav",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "runtimePlatform": {"operatingSystemFamily": "LINUX", "cpuArchitecture": "X86_64"},
+  "cpu": "1024",
+  "memory": "4096",
+  "executionRoleArn": "__EXECUTION_ROLE_ARN__",
+  "containerDefinitions": [
+    {
+      "name": "clamav",
+      "image": "clamav/clamav:stable",
+      "essential": true,
+      "portMappings": [{"containerPort": 3310, "protocol": "tcp", "name": "clamd"}],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "clamdcheck.sh"],
+        "interval": 30,
+        "timeout": 10,
+        "retries": 3,
+        "startPeriod": 300
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/beldium-__ENV__",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "clamav"
+        }
+      }
+    }
+  ]
+}

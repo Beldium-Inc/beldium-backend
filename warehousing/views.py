@@ -21,6 +21,7 @@ from accounts.models import AccountAuditEvent
 from common.exceptions import ConflictError
 from warehousing import models as m, serializers as s, services
 from warehousing.permissions import EDIT_ROLES, assert_editor, assert_reviewer, can_edit, can_review, warehouse_ids
+from organisations.rights import build_me
 from organisations.models import OrganisationMembership
 
 
@@ -290,6 +291,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.status = "under_review"
         application.save(update_fields=["status", "updated_at"])
         services.audit(request, application.warehouse, "review_started", application_id=str(application.pk))
+        services.lifecycle_email(application, "picked_up")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=None, responses=s.ApplicationSerializer)
@@ -303,6 +305,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.save(update_fields=["status", "submitted_at", "updated_at"])
         services.audit(request, application.warehouse, "application_submitted", application_id=str(application.pk))
         services.notify(application.warehouse, "Warehousing application submitted", "An warehousing application is ready for review.")
+        services.lifecycle_email(application, "submitted")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=s.DomainReviewInputSerializer, responses=s.DomainSerializer, parameters=[OpenApiParameter("key", OpenApiTypes.STR, OpenApiParameter.PATH)])
@@ -406,6 +409,9 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.save(update_fields=["status", "rationale", "reviewed_at", "updated_at"])
         services.audit(request, application.warehouse, "decision_recorded", verdict=application.status)
         services.notify(application.warehouse, "Warehousing application decision", application.status)
+        if application.status == "approved":
+            # Conditional approval is not full verification.
+            services.lifecycle_email(application, "verified")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(responses=s.SummarySerializer)
@@ -560,7 +566,7 @@ class SummaryViewSet(AtomicViewSet):
     @action(detail=False, methods=["get"])
     def me(self, request):
         warehouses = m.WarehouseOperator.objects.filter(pk__in=warehouse_ids(request.user)).select_related("organisation")
-        return Response({"is_staff": request.user.is_staff, "warehouses": [
+        return Response({**build_me(request.user, "warehousing"), "is_staff": request.user.is_staff, "warehouses": [
             {"id": warehouse.pk, "name": warehouse.organisation.name, "can_edit": can_edit(request.user, warehouse), "can_review": can_review(request.user, warehouse), "can_read": True}
             for warehouse in warehouses
         ]})

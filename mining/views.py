@@ -18,6 +18,7 @@ from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
 from rest_framework.exceptions import MethodNotAllowed, PermissionDenied
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -26,6 +27,7 @@ from rest_framework.views import APIView
 
 from accounts.audit import record_account_event
 from accounts.models import AccountAuditEvent
+from organisations.rights import build_me
 from organisations.models import Organisation
 from common.exceptions import AppError, ConflictError
 from common.files import serve_stored_file
@@ -663,6 +665,7 @@ class ApplicationViewSet(MiningViewSetMixin, viewsets.ModelViewSet):
         # The in-app bell is derived from pending, unclaimed applications; the
         # email is sent only once the row is committed so the link resolves.
         transaction.on_commit(lambda: notifications.notify_desk_of_application(application))
+        notifications.lifecycle_email(application, "submitted")
 
     def perform_update(self, serializer):
         if not can_decide(self.request.user) and serializer.instance.created_by_id != self.request.user.id:
@@ -700,6 +703,9 @@ class ApplicationViewSet(MiningViewSetMixin, viewsets.ModelViewSet):
             self.record(
                 "application_claimed", target=application.reference, application_id=str(application.id),
             )
+            # Only the first claim emails the miner; a release and re-claim
+            # finds the milestone already logged.
+            notifications.lifecycle_email(application, "picked_up")
         return Response(ApplicationSerializer(application, context={"request": request}).data)
 
     @extend_schema(request=None, responses=ApplicationSerializer)
@@ -854,6 +860,7 @@ class ApplicationViewSet(MiningViewSetMixin, viewsets.ModelViewSet):
             "application_approved", target=application.reference, detail=f"{site.name} verified.",
             application_id=str(application.id), site_id=str(site.id),
         )
+        notifications.lifecycle_email(application, "verified")
         return Response(ApplicationSerializer(application, context={"request": request}).data)
 
     @extend_schema(request=ApplicationDecisionSerializer, responses=ApplicationSerializer)
@@ -1166,6 +1173,18 @@ class MiningAuditViewSet(MiningViewSetMixin, viewsets.ReadOnlyModelViewSet):
     ordering = ["-created_at"]
     ordering_fields = ["created_at"]
 
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        # Decision 8: the Beldium Admin role has no access to any audit log.
+        from quality.permissions import admin_only
+
+        if admin_only(request.user):
+            from common.exceptions import AppError
+
+            raise AppError(
+                "Your role does not have access to the audit log.", code="audit_log_closed", status_code=403,
+            )
+
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return self.queryset
@@ -1401,11 +1420,14 @@ class MiningDashboardView(APIView):
 class MiningCapabilityView(APIView):
     """What this caller may do in the mining compliance vertical."""
 
-    permission_classes = [IsMiningParticipant]
+    # Open to any signed in caller (BE-O6): a pending or suspended member
+    # needs to learn that from here too. Without an audience the capability
+    # fields are all false and build_me gives no rights.
+    permission_classes = [IsAuthenticated]
 
     @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request):
-        return Response(capabilities(request.user))
+        return Response({**build_me(request.user, "mining"), **capabilities(request.user)})
 
 
 class MiningChecklistView(APIView):

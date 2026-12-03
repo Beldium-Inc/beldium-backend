@@ -113,6 +113,30 @@ class ComplianceDocumentUploadSerializer(serializers.ModelSerializer):
         return validate_upload(value)
 
 
+class DirectUploadStartSerializer(serializers.Serializer):
+    """What the browser says about a file before sending it to S3. The size
+    and type are checked again by S3 (the form's conditions) and against the
+    stored bytes when the upload finishes."""
+
+    document_type = serializers.CharField(max_length=100)
+    file_name = serializers.CharField(max_length=255)
+    content_type = serializers.ChoiceField(choices=sorted(ALLOWED_CONTENT_TYPES), error_messages={
+        "invalid_choice": "Only PDF, Word, JPEG, and PNG files are supported.",
+    })
+    size = serializers.IntegerField(min_value=1, error_messages={"min_value": "The file is empty."})
+
+    def validate_size(self, value):
+        if value > MAX_UPLOAD_SIZE:
+            raise serializers.ValidationError("File too large; the maximum size is 10 MB.")
+        return value
+
+    def validate_file_name(self, value):
+        extension = value.rsplit(".", 1)[-1].lower() if "." in value else ""
+        if extension not in {"pdf", "doc", "docx", "jpg", "jpeg", "png"}:
+            raise serializers.ValidationError("Only PDF, Word, JPEG, and PNG files are supported.")
+        return value
+
+
 class RequestedDocumentSerializer(serializers.ModelSerializer):
     def validate_due_date(self, value):
         return validate_due_date(value) if value else value

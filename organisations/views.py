@@ -6,33 +6,68 @@ from django.utils import timezone
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
+from django.conf import settings
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 
 from accounts.models import AccountAuditEvent
 from accounts.services import enqueue_account_email
+from accounts.throttles import MultiUnitRateMixin
 from organisations.audit import record_event
 from organisations.dedupe import apply_dedupe, plan_dedupe
-from organisations.models import JoinRequest, MembershipRole, Organisation, OrganisationInvitation, OrganisationMembership
+from organisations.models import (
+    VERIFIED_LOCKED_FIELDS,
+    JoinRequest,
+    MembershipRole,
+    Organisation,
+    OrganisationChangeRequest,
+    OrganisationInvitation,
+    OrganisationMembership,
+    generate_join_code,
+)
 from common.exceptions import ConflictError, ResourceNotFoundError
 from organisations.timeline import build_timeline
 from organisations.permissions import has_organisation_role
+from organisations.rights import organisation_sector, wrong_sector_message
 from organisations.serializers import (
+    INVALID_JOIN_CODE_MESSAGE,
+    JoinCodeLookupSerializer,
+    organisation_for_join_code,
     JoinRequestDecisionSerializer,
     JoinRequestSerializer,
     InvitationAcceptanceSerializer,
+    OrganisationChangeRequestSerializer,
     MembershipUpdateSerializer,
     OrganisationDecisionSerializer,
     AccountAuditEventSerializer,
     OrganisationInvitationSerializer,
     OrganisationMembershipSerializer,
     OrganisationSerializer,
+    TeamMemberSerializer,
 )
 
 
 ADMIN_ROLES = [MembershipRole.OWNER, MembershipRole.ADMIN]
+
+
+class JoinCodeThrottle(MultiUnitRateMixin, UserRateThrottle):
+    # A join code is short, so guessing has to be slow.
+    scope = "join_code"
+
+
+def join_link(code):
+    return f"{settings.FRONTEND_URL.rstrip('/')}/onboarding/join?code={code}"
+
+
+def join_code_payload(organisation):
+    return {"join_code": organisation.join_code, "join_url": join_link(organisation.join_code)}
+
+
+def display_name(user):
+    return user.full_name or user.email
 
 
 class OrganisationViewSet(viewsets.ModelViewSet):
@@ -70,6 +105,18 @@ class OrganisationViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         if not has_organisation_role(self.request.user, serializer.instance.id, ADMIN_ROLES):
             raise PermissionDenied("Only organisation administrators may update this organisation.")
+        instance = serializer.instance
+        if instance.verification_status == "verified" and not self.request.user.is_staff:
+            touched = [
+                field for field in VERIFIED_LOCKED_FIELDS
+                if field in serializer.validated_data and serializer.validated_data[field] != getattr(instance, field)
+            ]
+            if touched:
+                raise ConflictError(
+                    "This organisation is verified. Ask for a change instead; Beldium will review it "
+                    f"before the verified record changes ({', '.join(touched)}).",
+                    code="change_request_required",
+                )
         serializer.save()
         record_event(self.request, "organisation.updated", organisation=serializer.instance)
 
@@ -82,6 +129,10 @@ class OrganisationViewSet(viewsets.ModelViewSet):
     def members(self, request, pk=None):
         organisation = self.get_object()
         memberships = organisation.memberships.select_related("user")
+        # Section 2: staff see the team's names and roles only, never their
+        # email addresses or phone numbers.
+        if not has_organisation_role(request.user, organisation.id, ADMIN_ROLES):
+            return Response(TeamMemberSerializer(memberships.filter(is_active=True), many=True).data)
         return Response(OrganisationMembershipSerializer(memberships, many=True).data)
 
     @action(detail=True, methods=["get"], url_path="my-permissions")
@@ -107,9 +158,69 @@ class OrganisationViewSet(viewsets.ModelViewSet):
             request.user.full_name or request.user.email,
             invitation.get_role_display(),
             invitation.token,
+            organisation_sector(organisation),
         ))
         record_event(request, "membership.invited", organisation=organisation, email=invitation.email, role=invitation.role)
         return Response(OrganisationInvitationSerializer(invitation).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get", "post"], url_path="change-requests")
+    def change_requests(self, request, pk=None):
+        """Administrators ask for a correction; the verified record stays as it is until Beldium approves."""
+        organisation = self.get_object()
+        is_desk = request.user.is_staff or request.user.is_superuser
+        if not is_desk and not has_organisation_role(request.user, organisation.id, ADMIN_ROLES):
+            raise PermissionDenied("Only organisation administrators may ask for changes.")
+        if request.method == "GET":
+            return Response(OrganisationChangeRequestSerializer(organisation.change_requests.all(), many=True).data)
+        if is_desk and not has_organisation_role(request.user, organisation.id, ADMIN_ROLES):
+            raise PermissionDenied("Beldium staff review change requests; they do not file them.")
+        serializer = OrganisationChangeRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        changes = {
+            field: value for field, value in serializer.validated_data["changes"].items()
+            if value != getattr(organisation, field)
+        }
+        if not changes:
+            raise ConflictError("Those details already match the record.", code="no_change")
+        change = OrganisationChangeRequest.objects.create(
+            organisation=organisation, requested_by=request.user, changes=changes,
+            previous_values={field: getattr(organisation, field) for field in changes},
+            reason=serializer.validated_data.get("reason", ""),
+        )
+        record_event(request, "organisation.change_requested", organisation=organisation,
+                     change_request_id=str(change.id), fields=sorted(changes))
+        return Response(OrganisationChangeRequestSerializer(change).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(parameters=[OpenApiParameter("change_id", OpenApiTypes.UUID, OpenApiParameter.PATH)])
+    @action(detail=True, methods=["post"], url_path=r"change-requests/(?P<change_id>[^/.]+)/decide")
+    def decide_change_request(self, request, pk=None, change_id=None):
+        """Beldium staff approve (applies the new values, keeping the old ones on the request) or reject."""
+        if not (request.user.is_staff or request.user.is_superuser):
+            raise PermissionDenied("Only Beldium staff decide change requests.")
+        organisation = self.get_object()
+        decision = request.data.get("decision")
+        if decision not in ("approved", "rejected"):
+            raise ConflictError("decision must be approved or rejected.", code="invalid_decision")
+        with transaction.atomic():
+            change = get_object_or_404(
+                OrganisationChangeRequest.objects.select_for_update(), organisation=organisation, id=change_id,
+            )
+            if change.status != OrganisationChangeRequest.Status.PENDING:
+                raise ConflictError("This request was already decided.", code="already_decided")
+            if decision == "approved":
+                # Take the old values from the record as it is now, so the history is exact.
+                change.previous_values = {field: getattr(organisation, field) for field in change.changes}
+                for field, value in change.changes.items():
+                    setattr(organisation, field, value)
+                organisation.save(update_fields=[*change.changes.keys(), "updated_at"])
+            change.status = decision
+            change.decided_by = request.user
+            change.decided_at = timezone.now()
+            change.decision_note = str(request.data.get("note", ""))[:2000]
+            change.save()
+        record_event(request, f"organisation.change_{decision}", organisation=organisation,
+                     change_request_id=str(change.id), fields=sorted(change.changes))
+        return Response(OrganisationChangeRequestSerializer(change).data)
 
     @extend_schema(parameters=[OpenApiParameter("invitation_id", OpenApiTypes.UUID, OpenApiParameter.PATH)])
     @action(detail=True, methods=["post"], url_path=r"invitations/(?P<invitation_id>[^/.]+)/revoke")
@@ -124,6 +235,32 @@ class OrganisationViewSet(viewsets.ModelViewSet):
         invitation.save(update_fields=["revoked_at", "updated_at"])
         record_event(request, "membership.invitation_revoked", organisation=organisation, invitation_id=str(invitation.id))
         return Response({"message": "Invitation revoked."})
+
+    @extend_schema(responses=OpenApiTypes.OBJECT)
+    @action(detail=True, methods=["get"], url_path="join-code")
+    def join_code(self, request, pk=None):
+        """The code and link an administrator shares so colleagues can ask to join."""
+        organisation = self.get_object()
+        if not has_organisation_role(request.user, organisation.id, ADMIN_ROLES):
+            raise PermissionDenied("Only organisation administrators may view the join code.")
+        if not organisation.join_code:
+            organisation.save()
+        return Response(join_code_payload(organisation))
+
+    @extend_schema(request=None, responses=OpenApiTypes.OBJECT)
+    @action(detail=True, methods=["post"], url_path="join-code/rotate")
+    def rotate_join_code(self, request, pk=None):
+        """Replace the code. The old code and every link built from it stop working."""
+        organisation = self.get_object()
+        if not has_organisation_role(request.user, organisation.id, ADMIN_ROLES):
+            raise PermissionDenied("Only organisation administrators may change the join code.")
+        code = generate_join_code()
+        while Organisation.objects.filter(join_code=code).exists():
+            code = generate_join_code()
+        organisation.join_code = code
+        organisation.save(update_fields=["join_code", "updated_at"])
+        record_event(request, "membership.join_code_rotated", organisation=organisation)
+        return Response(join_code_payload(organisation))
 
     @action(detail=True, methods=["get"], url_path="join-requests")
     def join_requests(self, request, pk=None):
@@ -140,6 +277,20 @@ class OrganisationViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("The organisation owner cannot be modified through member management.")
         return membership
 
+    @staticmethod
+    def _guard_last_admin(organisation, membership):
+        """Refuse a change that would leave the organisation with no active
+        owner or administrator. Call it with the change about to be made: the
+        member is about to stop being an active admin."""
+        if not (membership.is_active and membership.role in ADMIN_ROLES):
+            return
+        others = organisation.memberships.filter(is_active=True, role__in=ADMIN_ROLES).exclude(id=membership.id)
+        if not others.exists():
+            raise ConflictError(
+                "This is the organisation's last administrator. Make someone else an administrator first.",
+                code="last_admin",
+            )
+
     @extend_schema(parameters=[OpenApiParameter("membership_id", OpenApiTypes.UUID, OpenApiParameter.PATH)])
     @action(detail=True, methods=["patch"], url_path=r"members/(?P<membership_id>[^/.]+)")
     def update_member(self, request, pk=None, membership_id=None):
@@ -149,6 +300,9 @@ class OrganisationViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         if serializer.validated_data.get("role") == MembershipRole.OWNER:
             raise PermissionDenied("Ownership transfer requires a dedicated workflow.")
+        new_role = serializer.validated_data.get("role", membership.role)
+        if new_role not in ADMIN_ROLES:
+            self._guard_last_admin(organisation, membership)
         for field, value in serializer.validated_data.items():
             setattr(membership, field, value)
         membership.save()
@@ -160,6 +314,7 @@ class OrganisationViewSet(viewsets.ModelViewSet):
     def suspend_member(self, request, pk=None, membership_id=None):
         organisation = self.get_object()
         membership = self._managed_membership(request, organisation, membership_id)
+        self._guard_last_admin(organisation, membership)
         membership.is_active = False
         membership.suspended_at = timezone.now()
         membership.save(update_fields=["is_active", "suspended_at", "updated_at"])
@@ -184,6 +339,7 @@ class OrganisationViewSet(viewsets.ModelViewSet):
     def remove_member(self, request, pk=None, membership_id=None):
         organisation = self.get_object()
         membership = self._managed_membership(request, organisation, membership_id)
+        self._guard_last_admin(organisation, membership)
         user_id = str(membership.user_id)
         membership.delete()
         record_event(request, "membership.removed", organisation=organisation, user_id=user_id)
@@ -280,9 +436,90 @@ class JoinRequestViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         organisation = serializer.validated_data["organisation"]
-        if OrganisationMembership.objects.filter(organisation=organisation, user=self.request.user, is_active=True).exists():
+        user = self.request.user
+        if OrganisationMembership.objects.filter(organisation=organisation, user=user, is_active=True).exists():
             raise PermissionDenied("You are already a member of this organisation.")
-        serializer.save(requester=self.request.user)
+        join_request = serializer.save(requester=user)
+        record_event(
+            self.request, "membership.join_request_created",
+            organisation=organisation, request_id=str(join_request.id),
+        )
+        role = join_request.get_requested_role_display()
+        admin_emails = list(
+            organisation.memberships.filter(is_active=True, role__in=ADMIN_ROLES)
+            .exclude(user=user)
+            .values_list("user__email", flat=True)
+        )
+
+        def notify():
+            for address in admin_emails:
+                enqueue_account_email(
+                    "send_join_request_received_email",
+                    address, organisation.name, display_name(user), user.email, role,
+                )
+            enqueue_account_email(
+                "send_join_request_submitted_email",
+                user.email, user.first_name, organisation.name, role,
+            )
+
+        transaction.on_commit(notify)
+
+    def get_throttles(self):
+        if self.action in {"create", "lookup"}:
+            return [JoinCodeThrottle()]
+        return super().get_throttles()
+
+    @extend_schema(request=JoinCodeLookupSerializer, responses=OpenApiTypes.OBJECT)
+    @action(detail=False, methods=["post"], permission_classes=[AllowAny])
+    def lookup(self, request):
+        """Name the organisation a code belongs to, so the requester can confirm it before asking.
+
+        Open before sign in, so someone choosing "Join an existing organisation"
+        can check their code before creating an account. It only ever returns
+        the name and type, and is rate limited by address when signed out.
+        """
+        serializer = JoinCodeLookupSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        organisation = organisation_for_join_code(serializer.validated_data["join_code"])
+        if organisation is None:
+            raise ResourceNotFoundError(INVALID_JOIN_CODE_MESSAGE, code="join_code_invalid")
+        wrong = wrong_sector_message(organisation, serializer.validated_data.get("sector", ""))
+        if wrong:
+            raise ConflictError(wrong, code="join_code_wrong_sector")
+        signed_in = request.user.is_authenticated
+        return Response({
+            "organisation": organisation.id,
+            "organisation_name": organisation.name,
+            "organisation_type": organisation.organisation_type,
+            "already_member": signed_in and organisation.memberships.filter(user=request.user, is_active=True).exists(),
+            "pending_request": signed_in and organisation.join_requests.filter(requester=request.user, status="pending").exists(),
+        })
+
+    @extend_schema(request=None, responses={status.HTTP_200_OK: JoinRequestSerializer})
+    @action(detail=True, methods=["post"])
+    @transaction.atomic
+    def cancel(self, request, pk=None):
+        """The requester withdraws a request that is still waiting (BE-O4).
+
+        get_queryset only holds the caller's own requests, so anyone else's
+        id answers 404 rather than confirming it exists.
+        """
+        join_request = get_object_or_404(
+            self.get_queryset().select_for_update(of=("self",)), pk=pk
+        )
+        if join_request.status != "pending":
+            raise ConflictError(
+                "Only a request that is still waiting can be withdrawn.",
+                code="join_request_not_pending",
+            )
+        join_request.status = "cancelled"
+        join_request.decided_at = timezone.now()
+        join_request.save(update_fields=["status", "decided_at", "updated_at"])
+        record_event(
+            request, "membership.join_request_cancelled",
+            organisation=join_request.organisation, request_id=str(join_request.id),
+        )
+        return Response(JoinRequestSerializer(join_request).data)
 
     @extend_schema(
         request=JoinRequestDecisionSerializer,
@@ -292,7 +529,7 @@ class JoinRequestViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def decide(self, request, pk=None):
         join_request = get_object_or_404(
-            JoinRequest.objects.select_for_update().select_related("organisation"), pk=pk
+            JoinRequest.objects.select_for_update().select_related("organisation", "requester"), pk=pk
         )
         if not has_organisation_role(request.user, join_request.organisation_id, ADMIN_ROLES):
             raise PermissionDenied("Only organisation administrators may decide join requests.")
@@ -320,9 +557,24 @@ class JoinRequestViewSet(viewsets.ModelViewSet):
                     "title": join_request.job_title,
                     "employee_id": join_request.employee_id,
                     "is_active": True,
+                    "suspended_at": None,
+                    "approved_by": request.user,
+                    "approved_at": join_request.decided_at,
                 },
             )
         record_event(request, f"membership.join_request_{join_request.status}", organisation=join_request.organisation, request_id=str(join_request.id))
+        requester = join_request.requester
+        approved = join_request.status == "approved"
+        granted_role = MembershipRole(approved_role).label if approved else join_request.get_requested_role_display()
+        transaction.on_commit(lambda: enqueue_account_email(
+            "send_join_request_decided_email",
+            requester.email,
+            requester.first_name,
+            join_request.organisation.name,
+            approved,
+            granted_role,
+            join_request.decision_notes,
+        ))
         return Response(JoinRequestSerializer(join_request).data)
 
 
@@ -345,10 +597,22 @@ class InvitationAcceptanceView(generics.GenericAPIView):
             )
         if invitation.email.lower() != request.user.email.lower():
             raise PermissionDenied("This invitation belongs to another email address.")
+        wrong = wrong_sector_message(invitation.organisation, serializer.validated_data.get("sector", ""))
+        if wrong:
+            raise ConflictError(wrong, code="invitation_wrong_sector")
         OrganisationMembership.objects.update_or_create(
             organisation=invitation.organisation,
             user=request.user,
-            defaults={"role": invitation.role, "is_active": True},
+            # An invite needs no second approval (D8): the admin who sent it
+            # is the approval.
+            defaults={
+                "role": invitation.role,
+                "is_active": True,
+                "suspended_at": None,
+                "invited_by": invitation.invited_by,
+                "approved_by": invitation.invited_by,
+                "approved_at": timezone.now(),
+            },
         )
         invitation.accepted_at = timezone.now()
         invitation.save(update_fields=["accepted_at", "updated_at"])

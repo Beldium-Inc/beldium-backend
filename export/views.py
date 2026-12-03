@@ -21,6 +21,7 @@ from accounts.models import AccountAuditEvent
 from common.exceptions import ConflictError
 from export import models as m, serializers as s, services
 from export.permissions import EDIT_ROLES, assert_editor, assert_reviewer, can_edit, can_review, exporter_ids
+from organisations.rights import build_me
 from organisations.models import OrganisationMembership
 
 
@@ -279,6 +280,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.status = "under_review"
         application.save(update_fields=["status", "updated_at"])
         services.audit(request, application.exporter, "review_started", application_id=str(application.pk))
+        services.lifecycle_email(application, "picked_up")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=None, responses=s.ApplicationSerializer)
@@ -292,6 +294,7 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.save(update_fields=["status", "submitted_at", "updated_at"])
         services.audit(request, application.exporter, "application_submitted", application_id=str(application.pk))
         services.notify(application.exporter, "Export application submitted", "An export application is ready for review.")
+        services.lifecycle_email(application, "submitted")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(request=s.DomainReviewInputSerializer, responses=s.DomainSerializer, parameters=[OpenApiParameter("key", OpenApiTypes.STR, OpenApiParameter.PATH)])
@@ -395,6 +398,9 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         application.save(update_fields=["status", "rationale", "reviewed_at", "updated_at"])
         services.audit(request, application.exporter, "decision_recorded", verdict=application.status)
         services.notify(application.exporter, "Export application decision", application.status)
+        if application.status == "approved":
+            # Conditional approval is not full verification.
+            services.lifecycle_email(application, "verified")
         return Response(self.get_serializer(application).data)
 
     @extend_schema(responses=s.SummarySerializer)
@@ -549,7 +555,7 @@ class SummaryViewSet(AtomicViewSet):
     @action(detail=False, methods=["get"])
     def me(self, request):
         exporters = m.Exporter.objects.filter(pk__in=exporter_ids(request.user)).select_related("organisation")
-        return Response({"is_staff": request.user.is_staff, "exporters": [
+        return Response({**build_me(request.user, "export"), "is_staff": request.user.is_staff, "exporters": [
             {"id": exporter.pk, "name": exporter.organisation.name, "can_edit": can_edit(request.user, exporter), "can_review": can_review(request.user, exporter), "can_read": True}
             for exporter in exporters
         ]})

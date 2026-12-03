@@ -3,7 +3,7 @@ from rest_framework.generics import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import MethodNotAllowed, PermissionDenied
+from rest_framework.exceptions import MethodNotAllowed, PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser, JSONParser
 from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
@@ -16,13 +16,15 @@ from pathlib import Path
 from accounts.audit import record_account_event
 from accounts.models import AccountAuditEvent
 from compliance.logistics_documents import LOGISTICS_DOCUMENT_CONDITIONS, LOGISTICS_DOCUMENT_TITLES, LOGISTICS_DOCUMENTS, is_logistics_application
-from compliance.models import ApprovalCondition, MessageReadReceipt, ApplicationMessage, ApplicationStatus, ComplianceApplication, ComplianceDocument, Personnel, REQUIRED_DOCUMENTS
+from compliance import direct_uploads
+from compliance.models import ApprovalCondition, MessageReadReceipt, ApplicationMessage, ApplicationStatus, ComplianceApplication, ComplianceDocument, PendingDocumentUpload, Personnel, REQUIRED_DOCUMENTS
 from compliance.permissions import IsApplicationMember
 from compliance.serializers import (
     ApplicationActivitySerializer,
     ApprovalConditionSerializer, ConditionEvidenceSerializer,
     ApplicationDecisionSerializer, ApplicationMessageSerializer, ComplianceApplicationSerializer,
-    ComplianceDocumentSerializer, ComplianceDocumentUploadSerializer, DocumentReviewSerializer, PersonnelSerializer,
+    ComplianceDocumentSerializer, ComplianceDocumentUploadSerializer, DirectUploadStartSerializer, DocumentReviewSerializer, PersonnelSerializer,
+    MAX_UPLOAD_SIZE,
     RequestedDocumentSerializer, application_progress,
     DashboardResponseSerializer,
     OrganisationSectionSerializer,
@@ -34,13 +36,42 @@ from compliance.quality_sections import (
     QUALITY_DOCUMENTS, QUALITY_DOCUMENT_TITLES, QUALITY_ORGANISATION_TYPES, QUALITY_SECTIONS,
     is_quality_application, quality_section_serializer,
 )
-from compliance.workflow import require_review, transition
+from compliance.workflow import picked_up, require_review, transition
+from compliance.signatory import mismatch_message, names_match
 from common.exceptions import AppError, ConflictError
 from common.files import serve_stored_file
 from organisations.models import MembershipRole
 
 
 EDIT_ROLES = {MembershipRole.OWNER, MembershipRole.ADMIN, MembershipRole.COMPLIANCE_MANAGER}
+
+
+def signatory_error(application, signed):
+    """An organisation declaration is signed by the representative named on it."""
+    full_name = (application.representative or {}).get("full_name", "")
+    if names_match(signed, full_name):
+        return ""
+    return mismatch_message(full_name, "the representative's full name")
+
+
+def quality_signature_error(user, signed):
+    """A Q&C declaration is signed by the account holder who submits it."""
+    if names_match(signed, user.full_name):
+        return ""
+    if not user.full_name:
+        return "Add your first and last name to your account before signing. The signature must match it exactly."
+    return mismatch_message(user.full_name, "your full name")
+
+
+def submission_signature_error(application, user):
+    """Re-check a saved signature at submit: the name it must match may have changed since."""
+    if is_quality_application(application):
+        declaration = application.quality_profile.get("declaration")
+        return quality_signature_error(user, declaration["signature"]) if declaration else ""
+    if application.declaration:
+        return signatory_error(application, application.declaration.get("signatory_name"))
+    return ""
+
 class ComplianceApplicationViewSet(viewsets.ModelViewSet):
     queryset = ComplianceApplication.objects.none()
     serializer_class = ComplianceApplicationSerializer
@@ -123,11 +154,13 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         if application.status == ApplicationStatus.VERIFIED:
             raise ConflictError("This application has been verified and can no longer be changed.", code="application_locked")
 
-    def _save_section(self, request, application, serializer_class, model_field):
+    def _save_section(self, request, application, serializer_class, model_field, check=None):
         self._assert_editor(application)
         self._assert_editable(application)
         serializer = serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
+        if check is not None:
+            check(serializer.validated_data["data"])
         setattr(application, model_field, serializer.data["data"])
         application.save(update_fields=[model_field, "updated_at"])
         self._record(application, "section_saved", section=model_field)
@@ -206,7 +239,14 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
     @extend_schema(request=DeclarationSectionSerializer, responses={status.HTTP_200_OK: ComplianceApplicationSerializer})
     @action(detail=True, methods=["patch"], url_path="sections/declaration", url_name="declaration-section")
     def declaration_section(self, request, pk=None):
-        return self._save_section(request, self.get_object(), DeclarationSectionSerializer, "declaration")
+        application = self.get_object()
+
+        def signed_by_representative(data):
+            error = signatory_error(application, data.get("signatory_name"))
+            if error:
+                raise ValidationError({"data": {"signatory_name": [error]}})
+
+        return self._save_section(request, application, DeclarationSectionSerializer, "declaration", check=signed_by_representative)
 
     @extend_schema(request=OpenApiTypes.OBJECT, responses={status.HTTP_200_OK: ComplianceApplicationSerializer})
     @action(
@@ -223,6 +263,10 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         serializer = quality_section_serializer(section)(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data["data"]
+        if section == "declaration":
+            error = quality_signature_error(request.user, data["signature"])
+            if error:
+                raise ValidationError({"data": {"signature": [error]}})
         application.quality_profile = {**application.quality_profile, section: data}
         fields = ["quality_profile", "updated_at"]
         if section == "organisation":
@@ -323,8 +367,26 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         application = self.get_object()
         if request.method == "GET":
             return Response(ComplianceDocumentSerializer(application.documents.all(), many=True, context={"request": request}).data)
-        self._assert_editor(application)
         document_type = request.data.get("document_type", "")
+        required, existing = self._document_target(application, document_type)
+        if "file" not in request.FILES:
+            raise AppError("A replacement file is required.", code="validation_error")
+        serializer = ComplianceDocumentUploadSerializer(existing, data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        title = required[document_type] if document_type in required else existing.title
+        document = serializer.save(application=application, title=title, status=ComplianceDocument.Status.SUBMITTED, review_notes="", reviewed_at=None, reviewed_by=None)
+        self._record(application, "document_uploaded", document_type=document.document_type, title=document.title)
+        self._sync_quality(application)
+        return Response(ComplianceDocumentSerializer(document, context={"request": request}).data, status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED)
+
+    def _document_target(self, application, document_type):
+        """Who may upload ``document_type`` now, and where it goes.
+
+        Shared by the multipart upload and the direct upload, so both refuse
+        the same things. Returns the sector's checklist and the existing
+        document of that type, if any.
+        """
+        self._assert_editor(application)
         # A verified Logistics account can still supply what the current
         # checklist asks for. Its verified evidence stays locked.
         if not (
@@ -333,8 +395,6 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
             and not application.documents.filter(document_type=document_type, status=ComplianceDocument.Status.VERIFIED).exists()
         ):
             self._assert_evidence_editable(application)
-        if "file" not in request.FILES:
-            raise AppError("A replacement file is required.", code="validation_error")
         if is_quality_application(application):
             required = QUALITY_DOCUMENT_TITLES
         elif is_logistics_application(application):
@@ -344,13 +404,97 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         existing = application.documents.filter(document_type=document_type).first()
         if document_type not in required and not existing:
             raise AppError("This document type has not been requested.", code="unknown_document_type")
-        serializer = ComplianceDocumentUploadSerializer(existing, data=request.data, context={"request": request})
+        return required, existing
+
+    @extend_schema(
+        request=DirectUploadStartSerializer,
+        responses={200: OpenApiTypes.OBJECT},
+        description=(
+            "Start a direct upload of a checklist or requested document (QC-02). "
+            "Returns mode \"direct\" with a presigned S3 POST (url and fields) valid for 15 minutes, "
+            "locked to one key, the declared content type and at most 10 MB. Post the file to S3 with "
+            "it, then call documents/uploads/{upload_id}/complete/. Returns mode \"server\" when files "
+            "are not kept in S3; then send the file to documents/ as multipart instead."
+        ),
+    )
+    @action(detail=True, methods=["post"], url_path="documents/uploads", url_name="start-document-upload", parser_classes=[JSONParser])
+    def start_document_upload(self, request, pk=None):
+        application = self.get_object()
+        serializer = DirectUploadStartSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        title = required[document_type] if document_type in required else existing.title
-        document = serializer.save(application=application, title=title, status=ComplianceDocument.Status.SUBMITTED, review_notes="", reviewed_at=None, reviewed_by=None)
+        data = serializer.validated_data
+        self._document_target(application, data["document_type"])
+        if not direct_uploads.enabled():
+            return Response({"mode": "server"})
+        key = direct_uploads.build_key(data["file_name"])
+        pending = PendingDocumentUpload.objects.create(
+            application=application,
+            document_type=data["document_type"],
+            key=key,
+            original_name=data["file_name"],
+            content_type=data["content_type"],
+            size=data["size"],
+            created_by=request.user,
+            expires_at=timezone.now() + direct_uploads.UPLOAD_WINDOW,
+        )
+        form = direct_uploads.presigned_post(key, data["content_type"], MAX_UPLOAD_SIZE)
+        return Response({
+            "mode": "direct",
+            "upload_id": str(pending.id),
+            "url": form["url"],
+            "fields": form["fields"],
+            "expires_at": pending.expires_at,
+            "max_size": MAX_UPLOAD_SIZE,
+        })
+
+    @extend_schema(
+        request=None,
+        responses={200: ComplianceDocumentSerializer, 201: ComplianceDocumentSerializer},
+        parameters=[OpenApiParameter("upload_id", OpenApiTypes.UUID, OpenApiParameter.PATH)],
+        description=(
+            "Finish a direct upload: the API checks the stored file and attaches it to the application. "
+            "Calling it again for a finished upload returns the same document."
+        ),
+    )
+    @action(
+        detail=True, methods=["post"], url_path=r"documents/uploads/(?P<upload_id>[^/.]+)/complete",
+        url_name="complete-document-upload", parser_classes=[JSONParser],
+    )
+    def complete_document_upload(self, request, pk=None, upload_id=None):
+        application = self.get_object()
+        pending = application.pending_uploads.filter(id=upload_id).select_for_update().first()
+        if not pending:
+            raise AppError("Upload not found.", code="not_found", status_code=404)
+        # Only the person who started it may finish it.
+        if pending.created_by_id != request.user.id:
+            raise PermissionDenied("This upload was started by someone else.")
+        if pending.completed_at:
+            if pending.document is None:
+                raise AppError("Upload not found.", code="not_found", status_code=404)
+            return Response(ComplianceDocumentSerializer(pending.document, context={"request": request}).data)
+        required, existing = self._document_target(application, pending.document_type)
+        try:
+            direct_uploads.check_stored_file(pending, MAX_UPLOAD_SIZE)
+        except direct_uploads.UploadProblem as problem:
+            raise AppError(str(problem), code=problem.code)
+        title = required[pending.document_type] if pending.document_type in required else existing.title
+        document = existing or ComplianceDocument(application=application, document_type=pending.document_type)
+        document.file.name = pending.key
+        document.title = title
+        document.status = ComplianceDocument.Status.SUBMITTED
+        document.review_notes = ""
+        document.reviewed_at = None
+        document.reviewed_by = None
+        document.save()
+        pending.completed_at = timezone.now()
+        pending.document = document
+        pending.save(update_fields=["completed_at", "document", "updated_at"])
         self._record(application, "document_uploaded", document_type=document.document_type, title=document.title)
         self._sync_quality(application)
-        return Response(ComplianceDocumentSerializer(document, context={"request": request}).data, status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED)
+        return Response(
+            ComplianceDocumentSerializer(document, context={"request": request}).data,
+            status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED,
+        )
 
     def _serve(self, stored_file, filename):
         """Stream a stored file; see common.files.serve_stored_file."""
@@ -447,6 +591,9 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
                 + ".",
                 code="documents_rejected", status_code=409, details=progress,
             )
+        error = submission_signature_error(application, request.user)
+        if error:
+            raise AppError(error, code="signatory_mismatch", status_code=409, details=progress)
         application.submitted_at = timezone.now()
         transition(application, ApplicationStatus.UNDER_REVIEW)
         # An incomplete file may be submitted, so what was missing at that
@@ -508,6 +655,7 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         if application.status != ApplicationStatus.ACTION_REQUIRED:
             transition(application, ApplicationStatus.ACTION_REQUIRED)
         record_account_event(request, "compliance.document_requested", application_id=str(application.id), organisation_id=str(application.organisation_id), document_id=str(document.id))
+        picked_up(application)
         self._sync_quality(application)
         return Response(RequestedDocumentSerializer(document).data, status=status.HTTP_201_CREATED)
 
@@ -529,6 +677,7 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         if document.status == "rejected" and application.status != ApplicationStatus.ACTION_REQUIRED:
             transition(application, ApplicationStatus.ACTION_REQUIRED)
         record_account_event(request, "compliance.document_reviewed", application_id=str(application.id), organisation_id=str(application.organisation_id), document_id=str(document.id), status=document.status)
+        picked_up(application)
         self._sync_quality(application)
         return Response(ComplianceDocumentSerializer(document, context={"request": request}).data)
 
