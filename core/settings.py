@@ -90,6 +90,12 @@ LOGISTICS_PORTAL_ORIGINS = config(
 # drivers, so the options screen links out to them.
 MINER_PORTAL_URL = config("MINER_PORTAL_URL", default=MINER_PORTAL_ORIGINS[0] if MINER_PORTAL_ORIGINS else "")
 LOGISTICS_PORTAL_URL = config("LOGISTICS_PORTAL_URL", default=LOGISTICS_PORTAL_ORIGINS[0] if LOGISTICS_PORTAL_ORIGINS else "")
+# The Quality & Control site. Invitation links to a Q&C organisation open here,
+# because the sign-up screen takes its sector from the site's host name.
+QUALITY_PORTAL_URL = config(
+    "QUALITY_PORTAL_URL",
+    default="https://qualitycontrol.beldium.com" if DEPLOYED else "http://qualitycontrol.localhost:8080",
+)
 
 if DEPLOYED:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
