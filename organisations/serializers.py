@@ -7,9 +7,11 @@ from accounts.serializers import UserSerializer
 from organisations.rights import wrong_sector_message
 from organisations.role_permissions import permissions_for_role
 from organisations.models import (
+    CHANGE_REQUEST_FIELDS,
     JoinRequest,
     MembershipRole,
     Organisation,
+    OrganisationChangeRequest,
     OrganisationInvitation,
     OrganisationMembership,
     SECTOR_CHOICES,
@@ -247,3 +249,36 @@ class AccountAuditEventSerializer(serializers.ModelSerializer):
     class Meta:
         model = AccountAuditEvent
         fields = ["id", "event_type", "actor_email", "ip_address", "metadata", "created_at"]
+
+
+class OrganisationChangeRequestSerializer(serializers.ModelSerializer):
+    requested_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OrganisationChangeRequest
+        fields = [
+            "id", "organisation", "requested_by", "requested_by_name", "changes", "previous_values",
+            "reason", "status", "decided_at", "decision_note", "created_at",
+        ]
+        read_only_fields = [
+            "id", "organisation", "requested_by", "previous_values", "status", "decided_at",
+            "decision_note", "created_at",
+        ]
+
+    def get_requested_by_name(self, obj) -> str:
+        return obj.requested_by.full_name or obj.requested_by.email
+
+    def validate_changes(self, value):
+        if not isinstance(value, dict) or not value:
+            raise serializers.ValidationError("Say which details should change.")
+        unknown = sorted(set(value) - set(CHANGE_REQUEST_FIELDS))
+        if unknown:
+            raise serializers.ValidationError(f"These details cannot be changed here: {', '.join(unknown)}.")
+        cleaned = {}
+        for key, new in value.items():
+            if not isinstance(new, str):
+                raise serializers.ValidationError(f"{key} must be text.")
+            cleaned[key] = new.strip()
+        if "name" in cleaned and not cleaned["name"]:
+            raise serializers.ValidationError("The organisation name cannot be empty.")
+        return cleaned

@@ -254,3 +254,41 @@ class SectorAccessGrant(TimeStampedModel):
 
     def __str__(self):
         return f"{self.organisation.name}: {self.sector}"
+
+
+# Fields an organisation's administrators may ask to change once it is verified.
+CHANGE_REQUEST_FIELDS = [
+    "name", "registration_number", "tax_identifier", "email", "phone_number",
+    "website", "address", "country", "state",
+]
+# Changing these after verification needs Beldium's review first.
+VERIFIED_LOCKED_FIELDS = ["name", "registration_number", "tax_identifier", "address", "country", "state"]
+
+
+class OrganisationChangeRequest(TimeStampedModel):
+    """A proposed correction to a verified organisation record.
+
+    The verified record is never overwritten by the request itself. Beldium's
+    desk approves or rejects it; on approval the new values are applied and the
+    values they replaced stay on this row as the history.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending review"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+
+    organisation = models.ForeignKey(Organisation, on_delete=models.CASCADE, related_name="change_requests")
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    changes = models.JSONField(default=dict)
+    previous_values = models.JSONField(default=dict, blank=True)
+    reason = models.TextField(blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING, db_index=True)
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]

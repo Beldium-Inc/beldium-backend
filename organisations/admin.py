@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from organisations.models import JoinRequest, Organisation, OrganisationInvitation, OrganisationMembership, SectorAccessGrant
+from organisations.models import OrganisationChangeRequest, JoinRequest, Organisation, OrganisationInvitation, OrganisationMembership, SectorAccessGrant
 from organisations.rights import organisation_sector
 
 admin.site.register(Organisation)
@@ -30,3 +30,20 @@ class OrganisationMembershipAdmin(admin.ModelAdmin):
 class SectorAccessGrantAdmin(admin.ModelAdmin):
     list_display = ["organisation", "sector", "is_active", "granted_by", "created_at", "revoked_at"]
     list_filter = ["sector", "is_active"]
+
+
+@admin.register(OrganisationChangeRequest)
+class OrganisationChangeRequestAdmin(admin.ModelAdmin):
+    """Read only: decisions go through the API so they are audited and apply the values once."""
+
+    list_display = ["organisation", "status", "requested_by", "created_at", "decided_at"]
+    list_filter = ["status"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

@@ -19,9 +19,11 @@ from accounts.throttles import MultiUnitRateMixin
 from organisations.audit import record_event
 from organisations.dedupe import apply_dedupe, plan_dedupe
 from organisations.models import (
+    VERIFIED_LOCKED_FIELDS,
     JoinRequest,
     MembershipRole,
     Organisation,
+    OrganisationChangeRequest,
     OrganisationInvitation,
     OrganisationMembership,
     generate_join_code,
@@ -37,6 +39,7 @@ from organisations.serializers import (
     JoinRequestDecisionSerializer,
     JoinRequestSerializer,
     InvitationAcceptanceSerializer,
+    OrganisationChangeRequestSerializer,
     MembershipUpdateSerializer,
     OrganisationDecisionSerializer,
     AccountAuditEventSerializer,
@@ -102,6 +105,18 @@ class OrganisationViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         if not has_organisation_role(self.request.user, serializer.instance.id, ADMIN_ROLES):
             raise PermissionDenied("Only organisation administrators may update this organisation.")
+        instance = serializer.instance
+        if instance.verification_status == "verified" and not self.request.user.is_staff:
+            touched = [
+                field for field in VERIFIED_LOCKED_FIELDS
+                if field in serializer.validated_data and serializer.validated_data[field] != getattr(instance, field)
+            ]
+            if touched:
+                raise ConflictError(
+                    "This organisation is verified. Ask for a change instead; Beldium will review it "
+                    f"before the verified record changes ({', '.join(touched)}).",
+                    code="change_request_required",
+                )
         serializer.save()
         record_event(self.request, "organisation.updated", organisation=serializer.instance)
 
@@ -146,6 +161,65 @@ class OrganisationViewSet(viewsets.ModelViewSet):
         ))
         record_event(request, "membership.invited", organisation=organisation, email=invitation.email, role=invitation.role)
         return Response(OrganisationInvitationSerializer(invitation).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get", "post"], url_path="change-requests")
+    def change_requests(self, request, pk=None):
+        """Administrators ask for a correction; the verified record stays as it is until Beldium approves."""
+        organisation = self.get_object()
+        is_desk = request.user.is_staff or request.user.is_superuser
+        if not is_desk and not has_organisation_role(request.user, organisation.id, ADMIN_ROLES):
+            raise PermissionDenied("Only organisation administrators may ask for changes.")
+        if request.method == "GET":
+            return Response(OrganisationChangeRequestSerializer(organisation.change_requests.all(), many=True).data)
+        if is_desk and not has_organisation_role(request.user, organisation.id, ADMIN_ROLES):
+            raise PermissionDenied("Beldium staff review change requests; they do not file them.")
+        serializer = OrganisationChangeRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        changes = {
+            field: value for field, value in serializer.validated_data["changes"].items()
+            if value != getattr(organisation, field)
+        }
+        if not changes:
+            raise ConflictError("Those details already match the record.", code="no_change")
+        change = OrganisationChangeRequest.objects.create(
+            organisation=organisation, requested_by=request.user, changes=changes,
+            previous_values={field: getattr(organisation, field) for field in changes},
+            reason=serializer.validated_data.get("reason", ""),
+        )
+        record_event(request, "organisation.change_requested", organisation=organisation,
+                     change_request_id=str(change.id), fields=sorted(changes))
+        return Response(OrganisationChangeRequestSerializer(change).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(parameters=[OpenApiParameter("change_id", OpenApiTypes.UUID, OpenApiParameter.PATH)])
+    @action(detail=True, methods=["post"], url_path=r"change-requests/(?P<change_id>[^/.]+)/decide")
+    def decide_change_request(self, request, pk=None, change_id=None):
+        """Beldium staff approve (applies the new values, keeping the old ones on the request) or reject."""
+        if not (request.user.is_staff or request.user.is_superuser):
+            raise PermissionDenied("Only Beldium staff decide change requests.")
+        organisation = self.get_object()
+        decision = request.data.get("decision")
+        if decision not in ("approved", "rejected"):
+            raise ConflictError("decision must be approved or rejected.", code="invalid_decision")
+        with transaction.atomic():
+            change = get_object_or_404(
+                OrganisationChangeRequest.objects.select_for_update(), organisation=organisation, id=change_id,
+            )
+            if change.status != OrganisationChangeRequest.Status.PENDING:
+                raise ConflictError("This request was already decided.", code="already_decided")
+            if decision == "approved":
+                # Take the old values from the record as it is now, so the history is exact.
+                change.previous_values = {field: getattr(organisation, field) for field in change.changes}
+                for field, value in change.changes.items():
+                    setattr(organisation, field, value)
+                organisation.save(update_fields=[*change.changes.keys(), "updated_at"])
+            change.status = decision
+            change.decided_by = request.user
+            change.decided_at = timezone.now()
+            change.decision_note = str(request.data.get("note", ""))[:2000]
+            change.save()
+        record_event(request, f"organisation.change_{decision}", organisation=organisation,
+                     change_request_id=str(change.id), fields=sorted(change.changes))
+        return Response(OrganisationChangeRequestSerializer(change).data)
 
     @extend_schema(parameters=[OpenApiParameter("invitation_id", OpenApiTypes.UUID, OpenApiParameter.PATH)])
     @action(detail=True, methods=["post"], url_path=r"invitations/(?P<invitation_id>[^/.]+)/revoke")
