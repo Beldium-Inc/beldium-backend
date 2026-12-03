@@ -133,6 +133,32 @@ class ComplianceDocument(TimeStampedModel):
         return Path(self.file.name).name if self.file else ""
 
 
+class PendingDocumentUpload(TimeStampedModel):
+    """One file the browser is sending straight to storage (QC-02).
+
+    The API hands out a short-lived, single-key upload form, the browser
+    sends the file to S3, and only when the API has checked the stored bytes
+    does the file become the application's document. Until then nothing on
+    the application changes, so a failed or abandoned upload loses nothing.
+    """
+
+    application = models.ForeignKey(ComplianceApplication, on_delete=models.CASCADE, related_name="pending_uploads")
+    document_type = models.CharField(max_length=100)
+    # The storage key the upload form is locked to. Becomes the document's
+    # file name, so it fits ComplianceDocument.file's 100 characters.
+    key = models.CharField(max_length=100, unique=True)
+    original_name = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=120)
+    size = models.PositiveIntegerField()
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")
+    expires_at = models.DateTimeField()
+    completed_at = models.DateTimeField(null=True, blank=True)
+    document = models.ForeignKey(ComplianceDocument, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+
+    class Meta:
+        indexes = [models.Index(fields=["completed_at", "expires_at"])]
+
+
 class ApplicationMessage(TimeStampedModel):
     application = models.ForeignKey(ComplianceApplication, on_delete=models.CASCADE, related_name="messages")
     author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="compliance_messages")
