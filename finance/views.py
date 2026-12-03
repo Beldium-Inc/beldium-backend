@@ -1,5 +1,10 @@
 from django.utils import timezone
+from collections import OrderedDict
+from decimal import Decimal
+
 from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 
 from finance.models import Invoice, InvoiceStatus, Payment
@@ -22,6 +27,32 @@ class InvoiceViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user, status=InvoiceStatus.ISSUED, issued_at=timezone.now())
+
+    @action(detail=False, methods=["get"], url_path="outstanding")
+    def outstanding(self, request):
+        """Invoices that still have a balance, oldest first, with balance and age.
+
+        Same visibility as the invoice list. Optional ``?currency=USD``.
+        Totals are per currency because balances in different currencies cannot be added.
+        """
+        qs = self.get_queryset().exclude(
+            status__in=[InvoiceStatus.DRAFT, InvoiceStatus.PAID, InvoiceStatus.CANCELLED]
+        )
+        currency = request.query_params.get("currency")
+        if currency:
+            qs = qs.filter(currency=currency.upper())
+        rows = [inv for inv in qs.order_by("issued_at", "created_at") if inv.balance > 0]
+        totals = OrderedDict()
+        for inv in rows:
+            totals[inv.currency] = totals.get(inv.currency, Decimal("0.00")) + inv.balance
+        page = self.paginate_queryset(rows)
+        data = self.get_serializer(page if page is not None else rows, many=True).data
+        payload = OrderedDict(
+            count=len(rows),
+            totals_by_currency={cur: str(total) for cur, total in totals.items()},
+            results=data,
+        )
+        return Response(payload)
 
 
 class PaymentViewSet(viewsets.ModelViewSet):

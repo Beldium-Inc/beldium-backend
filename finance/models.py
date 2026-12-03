@@ -18,8 +18,9 @@ import secrets
 
 from django.conf import settings
 from decimal import Decimal, ROUND_HALF_UP
+from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
-from django.db import models
+from django.db import models, transaction as db_transaction
 from django.utils import timezone
 
 from common.models import TimeStampedModel
@@ -126,25 +127,52 @@ class Invoice(TimeStampedModel):
 
     @property
     def amount_paid(self):
+        """Confirmed money only: payments that have cleared."""
         total = self.payments.filter(status=PaymentStatus.CLEARED).aggregate(models.Sum("amount"))["amount__sum"]
-        return total or 0
+        return Decimal(total or 0).quantize(Decimal("0.01"))
+
+    @property
+    def balance(self):
+        """Amount minus confirmed payments. Overpayment is refused on write, so this is never negative."""
+        return self.amount - self.amount_paid
 
     @property
     def amount_outstanding(self):
-        return max(self.amount - self.amount_paid, 0)
+        return max(self.balance, Decimal("0.00"))
+
+    @property
+    def age_days(self):
+        """Whole days since the invoice was issued (created, if never issued)."""
+        start = self.issued_at or self.created_at
+        return max((timezone.now() - start).days, 0) if start else None
+
+    @property
+    def days_overdue(self):
+        if not self.due_at or self.due_at >= timezone.now():
+            return 0
+        return (timezone.now() - self.due_at).days
 
     def refresh_status(self):
-        """Recompute status from recorded payments. Called after each payment write."""
-        if self.status == InvoiceStatus.CANCELLED:
+        """Recompute status from confirmed payments. Called after each payment write.
+
+        Draft, cancelled and disputed invoices keep their status: a person put
+        them there and only a person takes them out.
+        """
+        if self.status in {InvoiceStatus.CANCELLED, InvoiceStatus.DRAFT, InvoiceStatus.DISPUTED}:
             return
         paid = self.amount_paid
-        if paid >= self.amount and self.amount > 0:
+        if self.amount > 0 and paid >= self.amount:
             self.status = InvoiceStatus.PAID
             self.paid_at = self.paid_at or timezone.now()
-        elif paid > 0:
-            self.status = InvoiceStatus.PARTIALLY_PAID
-        elif self.due_at and self.due_at < timezone.now() and self.status in {InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID}:
-            self.status = InvoiceStatus.OVERDUE
+        else:
+            # A reversed payment can take a paid invoice back, so clear paid_at.
+            self.paid_at = None
+            if paid > 0:
+                self.status = InvoiceStatus.PARTIALLY_PAID
+            elif self.due_at and self.due_at < timezone.now():
+                self.status = InvoiceStatus.OVERDUE
+            else:
+                self.status = InvoiceStatus.ISSUED
         self.save(update_fields=["status", "paid_at", "updated_at"])
 
 
@@ -168,6 +196,31 @@ class Payment(TimeStampedModel):
     def __str__(self):
         return self.reference
 
+    def check_against_invoice(self, invoice):
+        """Refuse a payment the invoice cannot take: wrong currency, cancelled invoice, or overpayment."""
+        if (self.currency or "").upper() != (invoice.currency or "").upper():
+            raise ValidationError({
+                "currency": f"Payment is in {self.currency} but invoice {invoice.reference} is in {invoice.currency}.",
+            })
+        if invoice.status == InvoiceStatus.CANCELLED:
+            raise ValidationError({"invoice": f"Invoice {invoice.reference} is cancelled and cannot take payments."})
+        if self.status == PaymentStatus.CLEARED:
+            others = invoice.payments.filter(status=PaymentStatus.CLEARED)
+            if self.pk:
+                others = others.exclude(pk=self.pk)
+            already = others.aggregate(models.Sum("amount"))["amount__sum"] or Decimal("0.00")
+            balance = invoice.amount - already
+            if Decimal(self.amount) > balance:
+                raise ValidationError({
+                    "amount": f"Payment of {self.amount} {invoice.currency} is more than the balance due "
+                              f"({max(balance, Decimal('0.00'))} {invoice.currency}) on invoice {invoice.reference}.",
+                })
+
     def save(self, *args, **kwargs):
-        super().save(*args, **kwargs)
-        self.invoice.refresh_status()
+        # Lock the invoice so two payments recorded at once cannot both fit the same balance.
+        with db_transaction.atomic():
+            invoice = Invoice.objects.select_for_update().get(pk=self.invoice_id)
+            self.amount = Decimal(self.amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            self.check_against_invoice(invoice)
+            super().save(*args, **kwargs)
+            invoice.refresh_status()
