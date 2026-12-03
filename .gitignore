@@ -11,3 +11,4 @@ staticfiles/
 .pytest_cache/
 
 .claude
+*.sqlite3.backup
