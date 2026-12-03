@@ -31,7 +31,7 @@
       "environment": {
         "GUNICORN_WORKERS": "3",
         "GUNICORN_TIMEOUT": "90",
-        "SECOND_FACTOR_ENFORCED": "False"
+        "SECOND_FACTOR_ENFORCED": "True"
       }
     },
     "worker": {
