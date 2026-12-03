@@ -8,6 +8,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 
+from accounts.branding import brand_for_sector, brand_for_user, sector_portal_url, sender_for
 from accounts.models import User
 
 logger = logging.getLogger(__name__)
@@ -20,11 +21,13 @@ def _alarm_handler(signum, frame):
 
 
 def _send_template(*, recipient, subject, template, context):
+    # Every template names its workspace; callers pass the brand they resolved.
+    context = {"brand": brand_for_sector(""), **context}
     html = render_to_string(template, context)
     email = EmailMultiAlternatives(
         subject=subject,
         body=strip_tags(html),
-        from_email=settings.DEFAULT_FROM_EMAIL,
+        from_email=sender_for(context["brand"]),
         to=[recipient],
     )
     email.attach_alternative(html, "text/html")
@@ -70,6 +73,7 @@ def send_email_verification(self, user_id, code):
         "verification_code": code,
         "expires_in_minutes": 10,
         "frontend_url": settings.FRONTEND_URL,
+        "brand": brand_for_user(user),
     }
     _send_template(
         recipient=user.email,
@@ -91,7 +95,7 @@ def send_password_reset_email(user_id, code):
         recipient=user.email,
         subject="Reset your Beldium password",
         template="accounts/security_code.html",
-        context={"first_name": user.first_name, "verification_code": code, "purpose": "reset your password", "expires_in_minutes": 10},
+        context={"first_name": user.first_name, "verification_code": code, "purpose": "reset your password", "expires_in_minutes": 10, "brand": brand_for_user(user)},
     )
 
 
@@ -106,7 +110,7 @@ def send_email_change_email(user_id, new_email, code):
         recipient=new_email,
         subject="Confirm your new Beldium email",
         template="accounts/security_code.html",
-        context={"first_name": user.first_name, "verification_code": code, "purpose": "confirm your new email address", "expires_in_minutes": 10},
+        context={"first_name": user.first_name, "verification_code": code, "purpose": "confirm your new email address", "expires_in_minutes": 10, "brand": brand_for_user(user)},
     )
 
 
@@ -117,27 +121,31 @@ def send_welcome_email(user_id):
     user = User.objects.filter(id=user_id).only("email", "first_name").first()
     if not user:
         return
+    brand = brand_for_user(user)
     _send_template(
         recipient=user.email,
-        subject="Welcome to Beldium Mining Compliance",
+        subject=f"Welcome to {brand}",
         template="accounts/welcome.html",
-        context={"first_name": user.first_name, "frontend_url": settings.FRONTEND_URL},
+        context={"first_name": user.first_name, "frontend_url": settings.FRONTEND_URL, "brand": brand},
     )
 
 
 @shared_task(
     name="accounts.send_organisation_invitation_email",
 )
-def send_organisation_invitation_email(email_address, organisation_name, inviter_name, role, token):
+def send_organisation_invitation_email(email_address, organisation_name, inviter_name, role, token, sector=""):
+    """``sector`` is the organisation's own, resolved from its stored records by the caller."""
+    brand = brand_for_sector(sector)
     _send_template(
         recipient=email_address,
-        subject=f"Join {organisation_name} on Beldium",
+        subject=f"Join {organisation_name} on {brand}",
         template="accounts/organisation_invitation.html",
         context={
             "organisation_name": organisation_name,
             "inviter_name": inviter_name,
             "role": role,
-            "accept_url": f"{settings.FRONTEND_URL.rstrip('/')}/onboarding?invitation={token}",
+            "brand": brand,
+            "accept_url": f"{sector_portal_url(sector).rstrip('/')}/onboarding?invitation={token}",
         },
     )
 

@@ -29,7 +29,7 @@ from organisations.models import (
 from common.exceptions import ConflictError, ResourceNotFoundError
 from organisations.timeline import build_timeline
 from organisations.permissions import has_organisation_role
-from organisations.rights import wrong_sector_message
+from organisations.rights import organisation_sector, wrong_sector_message
 from organisations.serializers import (
     INVALID_JOIN_CODE_MESSAGE,
     JoinCodeLookupSerializer,
@@ -143,6 +143,7 @@ class OrganisationViewSet(viewsets.ModelViewSet):
             request.user.full_name or request.user.email,
             invitation.get_role_display(),
             invitation.token,
+            organisation_sector(organisation),
         ))
         record_event(request, "membership.invited", organisation=organisation, email=invitation.email, role=invitation.role)
         return Response(OrganisationInvitationSerializer(invitation).data, status=status.HTTP_201_CREATED)
