@@ -178,8 +178,9 @@ def actor_label(user):
     return name or user.email
 
 
-def audit_entry(user, action, detail=""):
-    return {
+def audit_entry(user, action, detail="", *, rule_version=None):
+    """A history entry on a record. Decisions pass the rule version they used."""
+    entry = {
         "id": new_id(),
         "at": timezone.now().isoformat(),
         "actor": actor_label(user),
@@ -187,6 +188,9 @@ def audit_entry(user, action, detail=""):
         "action": action,
         "detail": detail,
     }
+    if rule_version is not None:
+        entry["rule_version"] = rule_version
+    return entry
 
 
 def gen_hash(*parts):

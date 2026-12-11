@@ -477,9 +477,15 @@ class SettingValueType(models.TextChoices):
     JSON = "json", "Structured value"
 
 
+class NoDeleteQuerySet(models.QuerySet):
+    def delete(self):
+        raise PermissionError("Settings are never deleted.")
+
+
 class QualitySetting(models.Model):
     """A named Q&C rule value. The value itself lives in the change log, so
-    every value it ever had, and when it took effect, is kept."""
+    every value it ever had, and when it took effect, is kept. Never deleted
+    (here and by a database trigger, migration 0013)."""
 
     key = models.CharField(max_length=60, primary_key=True)
     label = models.CharField(max_length=200)
@@ -487,6 +493,8 @@ class QualitySetting(models.Model):
     value_type = models.CharField(max_length=20, choices=SettingValueType.choices)
     owner = models.CharField(max_length=120, help_text="Who decides the value")
     note = models.TextField(blank=True)
+
+    objects = NoDeleteQuerySet.as_manager()
 
     class Meta:
         ordering = ["key"]
