@@ -192,7 +192,13 @@ class Sample(TimeStampedModel):
 class Certificate(TimeStampedModel):
     reference = models.CharField(max_length=50, unique=True, default=certificate_reference, editable=False)
     # A certificate cannot disappear with its sample. Corrections are new records.
-    sample = models.ForeignKey(Sample, on_delete=models.PROTECT, related_name="certificates")
+    # Old flow certificates point to a sample; T-01 certificates point to a batch.
+    sample = models.ForeignKey(Sample, on_delete=models.PROTECT, related_name="certificates", null=True, blank=True)
+    batch = models.OneToOneField(
+        "Batch", on_delete=models.PROTECT, related_name="certificate", null=True, blank=True,
+    )
+    seal_number = models.CharField(max_length=60, blank=True)
+    quantity_kg = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
     issued_at = models.DateTimeField(default=timezone.now)
     issued_by = models.CharField(max_length=255, blank=True)
     valid_until = models.DateTimeField(null=True, blank=True)
@@ -254,6 +260,8 @@ class QualityNonConformity(TimeStampedModel):
     is_legacy = models.BooleanField(default=False, db_index=True)
 
     raised_by_user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    # Set when the NCR was raised by a FAIL decision on a T-01 batch.
+    batch = models.ForeignKey("Batch", on_delete=models.PROTECT, null=True, blank=True, related_name="non_conformities")
 
     class Meta:
         ordering = ["-created_at"]
@@ -576,3 +584,416 @@ class QualityIdCounter(models.Model):
 
     def delete(self, *args, **kwargs):
         raise PermissionError("ID counters are never deleted, so numbers are never reused.")
+
+
+# --- T-01 batch flow, stages S01 to S10 (Release 2 to 4 of the pack) ---------
+#
+# One batch goes from the supplier's declaration to an issued certificate.
+# The stage moves only through quality.workflow.sync, which checks the gates
+# and the role and writes the audit entry in the same transaction.
+#
+# Every record below except Batch is append only: a correction is a new row
+# that points to the row it replaces (supersedes). Updates and deletes are
+# refused here and by database triggers (migration 0015).
+
+
+class AppendOnlyModel(models.Model):
+    objects = AppendOnlyQuerySet.as_manager()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise PermissionError(f"{type(self).__name__} rows are append only.")
+        kwargs["force_insert"] = True
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PermissionError(f"{type(self).__name__} rows are append only.")
+
+
+class BatchStage(models.TextChoices):
+    # Working names, read from the order of the record types in the access
+    # grid (Figure 5). TODO(Q&C Partner): confirm the S01 to S10 names
+    # against the pack's status list.
+    S01_DECLARED = "S01", "Batch declared"
+    S02_SITE_VERIFIED = "S02", "Site verified"
+    S03_SAMPLING_ASSIGNED = "S03", "Sampling assigned"
+    S04_SAMPLED = "S04", "Sampled and sealed"
+    S05_IN_CUSTODY = "S05", "In custody"
+    S06_RECEIVED = "S06", "Received at laboratory"
+    S07_ASSAYED = "S07", "Assay reported"
+    S08_DECIDED_PASS = "S08", "Quality decision PASS"
+    S09_EVIDENCE_COMPLETE = "S09", "Evidence package complete"
+    S10_CERTIFIED = "S10", "Certificate issued"
+    FAILED = "FAILED", "FAIL, final"
+
+
+class Batch(TimeStampedModel):
+    """A supplier's batch. Declared values are locked on submit: there is no
+    update path. Only the stage changes, through quality.workflow."""
+
+    reference = models.CharField(max_length=60, unique=True)
+    supplier_organisation = models.ForeignKey(
+        "organisations.Organisation", on_delete=models.PROTECT, related_name="quality_batches",
+    )
+    mine_site = models.ForeignKey("mining.MineSite", on_delete=models.PROTECT, related_name="quality_batches")
+    mineral_code = models.CharField(max_length=40)
+    declared_quantity_kg = models.DecimalField(max_digits=14, decimal_places=3)
+    declared_grade = models.CharField(max_length=120, blank=True)
+    buyer_spec = models.ForeignKey(BuyerSpec, on_delete=models.PROTECT, related_name="batches")
+    stage = models.CharField(max_length=8, choices=BatchStage.choices, default=BatchStage.S01_DECLARED, db_index=True)
+    declared_by_id = models.UUIDField(null=True, blank=True)
+    declared_by_name = models.CharField(max_length=255, blank=True)
+    # Set when a Beldium person declared for the supplier. The declaration
+    # then needs the second approver (decision 3) before the batch moves on.
+    on_behalf = models.BooleanField(default=False)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def delete(self, *args, **kwargs):
+        raise PermissionError("Batches are never deleted.")
+
+    def __str__(self):
+        return self.reference
+
+
+class BatchStageChange(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="stage_changes")
+    from_stage = models.CharField(max_length=8, blank=True)
+    to_stage = models.CharField(max_length=8)
+    actor_id = models.UUIDField(null=True, blank=True)
+    actor_name = models.CharField(max_length=255, blank=True)
+    reason = models.TextField(blank=True)
+    rule_version = models.CharField(max_length=20, blank=True)
+    occurred_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["occurred_at"]
+
+
+class SecondApprovalStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    APPROVED = "approved", "Approved"
+    REJECTED = "rejected", "Rejected"
+
+
+class SecondApprovalRequest(AppendOnlyModel):
+    """Decision 3: a decision or upload made on behalf of a company waits
+    for the second approver. The answer is a SecondApprovalDecision row."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="second_approvals")
+    target_type = models.CharField(max_length=40)
+    target_id = models.CharField(max_length=64)
+    on_behalf_of = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    requested_by_id = models.UUIDField()
+    requested_by_name = models.CharField(max_length=255, blank=True)
+    requested_at = models.DateTimeField(default=timezone.now)
+    summary = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["-requested_at"]
+
+    @property
+    def decision(self):
+        return self.decisions.order_by("-decided_at").first()
+
+    @property
+    def status(self):
+        decision = self.decision
+        return decision.decision if decision else SecondApprovalStatus.PENDING
+
+
+class SecondApprovalDecision(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    request = models.ForeignKey(SecondApprovalRequest, on_delete=models.PROTECT, related_name="decisions")
+    decision = models.CharField(max_length=10, choices=[
+        (SecondApprovalStatus.APPROVED, "Approved"), (SecondApprovalStatus.REJECTED, "Rejected"),
+    ])
+    decided_by_id = models.UUIDField()
+    decided_by_name = models.CharField(max_length=255, blank=True)
+    decided_by_email = models.CharField(max_length=254, blank=True)
+    reason = models.TextField(blank=True)
+    decided_at = models.DateTimeField(default=timezone.now)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["request"], name="one_decision_per_second_approval")]
+
+
+class FieldAssignmentKind(models.TextChoices):
+    SITE_INSPECTION = "site_inspection", "Site inspection"
+    SAMPLING = "sampling", "Sampling"
+
+
+class FieldAssignment(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="assignments")
+    kind = models.CharField(max_length=20, choices=FieldAssignmentKind.choices)
+    reference = models.CharField(max_length=60, unique=True)
+    organisation = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    assigned_by_id = models.UUIDField()
+    assigned_by_name = models.CharField(max_length=255, blank=True)
+    assigned_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["assigned_at"]
+        constraints = [models.UniqueConstraint(fields=["batch", "kind"], name="one_assignment_per_kind")]
+
+
+class GpsFields(models.Model):
+    latitude = models.DecimalField(max_digits=9, decimal_places=6)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6)
+    device_time = models.DateTimeField()
+    server_time = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        abstract = True
+
+
+class SiteInspection(AppendOnlyModel, GpsFields):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="site_inspections")
+    assignment = models.ForeignKey(FieldAssignment, on_delete=models.PROTECT, related_name="+")
+    inspector_id = models.UUIDField()
+    inspector_name = models.CharField(max_length=255, blank=True)
+    distance_from_site_m = models.FloatField()
+    findings = models.TextField(blank=True)
+    site_matches_declaration = models.BooleanField()
+    rule_version = models.CharField(max_length=20, blank=True)
+
+
+class SamplingRecord(AppendOnlyModel, GpsFields):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="sampling_records")
+    assignment = models.ForeignKey(FieldAssignment, on_delete=models.PROTECT, related_name="+")
+    sample_reference = models.CharField(max_length=60, unique=True)
+    seal_number = models.CharField(max_length=60, unique=True)
+    sample_mass_kg = models.DecimalField(max_digits=10, decimal_places=3)
+    sampler_id = models.UUIDField()
+    sampler_name = models.CharField(max_length=255, blank=True)
+    # D6: the sampler confirms no conflict of interest with the supplier.
+    no_conflict_of_interest = models.BooleanField()
+    distance_from_site_m = models.FloatField()
+    notes = models.TextField(blank=True)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+
+class CustodyHeader(AppendOnlyModel):
+    """COC_RECORD. Opened when the sampling record is submitted."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.OneToOneField(Batch, on_delete=models.PROTECT, related_name="custody_header")
+    sampling_record = models.OneToOneField(SamplingRecord, on_delete=models.PROTECT, related_name="custody_header")
+    seal_number = models.CharField(max_length=60)
+    opened_by_organisation = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    opened_at = models.DateTimeField(default=timezone.now)
+
+
+class CustodyTransfer(AppendOnlyModel, GpsFields):
+    """The giver's half of a handover. The receiver's half is a CustodyConfirmation."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="custody_transfers")
+    sequence = models.PositiveIntegerField()
+    from_organisation = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    to_organisation = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    given_by_id = models.UUIDField()
+    given_by_name = models.CharField(max_length=255, blank=True)
+    seal_number = models.CharField(max_length=60)
+    seal_intact = models.BooleanField()
+    rule_version = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        ordering = ["sequence"]
+        constraints = [models.UniqueConstraint(fields=["batch", "sequence"], name="unique_custody_sequence")]
+
+
+class CustodyConfirmation(AppendOnlyModel, GpsFields):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    transfer = models.OneToOneField(CustodyTransfer, on_delete=models.PROTECT, related_name="confirmation")
+    received_by_id = models.UUIDField()
+    received_by_name = models.CharField(max_length=255, blank=True)
+    seal_number = models.CharField(max_length=60)
+    seal_intact = models.BooleanField()
+    distance_from_giver_m = models.FloatField()
+    rule_version = models.CharField(max_length=20, blank=True)
+
+
+class BatchTestRequest(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.OneToOneField(Batch, on_delete=models.PROTECT, related_name="test_request")
+    reference = models.CharField(max_length=60, unique=True)
+    laboratory = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    methods = models.JSONField(default=list)
+    # A copy of the buyer spec limits at the time of the request.
+    limits = models.JSONField(default=list)
+    requested_by_id = models.UUIDField()
+    requested_by_name = models.CharField(max_length=255, blank=True)
+    requested_at = models.DateTimeField(default=timezone.now)
+
+
+class LabReceipt(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.OneToOneField(Batch, on_delete=models.PROTECT, related_name="lab_receipt")
+    laboratory = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    received_by_id = models.UUIDField()
+    received_by_name = models.CharField(max_length=255, blank=True)
+    seal_number = models.CharField(max_length=60)
+    seal_intact = models.BooleanField()
+    condition_note = models.TextField(blank=True)
+    received_at = models.DateTimeField(default=timezone.now)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+
+class AssayReport(AppendOnlyModel):
+    """The laboratory's report. results is a list of
+    {analyte, method, value, unit, uncertainty}. A correction is a new report
+    that supersedes this one, allowed only before the quality decision."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="assay_reports")
+    supersedes = models.OneToOneField("self", on_delete=models.PROTECT, null=True, blank=True, related_name="superseded_by")
+    laboratory = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="+")
+    seal_number = models.CharField(max_length=60)
+    results = models.JSONField(default=list)
+    file = models.FileField(upload_to="quality/assay-reports/%Y/%m/", validators=[FileExtensionValidator(["pdf"])])
+    file_sha256 = models.CharField(max_length=64)
+    submitted_by_id = models.UUIDField()
+    submitted_by_name = models.CharField(max_length=255, blank=True)
+    submitted_at = models.DateTimeField(default=timezone.now)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        ordering = ["submitted_at"]
+
+
+class DecisionOutcome(models.TextChoices):
+    PASS = "PASS", "PASS"
+    FAIL = "FAIL", "FAIL"
+    BORDERLINE = "BORDERLINE", "BORDERLINE"
+
+
+class QualityDecision(AppendOnlyModel):
+    """parameters holds one entry per tested parameter:
+    {analyte, value, uncertainty, unit, limit, outcome, borderline_rule}.
+    The overall outcome is worked out by the system: any FAIL is FAIL, else
+    any BORDERLINE is BORDERLINE, else PASS."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="decisions")
+    supersedes = models.OneToOneField("self", on_delete=models.PROTECT, null=True, blank=True, related_name="superseded_by")
+    assay_report = models.ForeignKey(AssayReport, on_delete=models.PROTECT, related_name="+")
+    outcome = models.CharField(max_length=12, choices=DecisionOutcome.choices)
+    parameters = models.JSONField(default=list)
+    note = models.TextField(blank=True)
+    decided_by_id = models.UUIDField()
+    decided_by_name = models.CharField(max_length=255, blank=True)
+    decided_at = models.DateTimeField(default=timezone.now)
+    rule_version = models.CharField(max_length=20)
+
+    class Meta:
+        ordering = ["decided_at"]
+
+
+class HoldReason(models.TextChoices):
+    SAMPLING_DISTANCE = "sampling_distance", "Sampled too far from the registered site"
+    SITE_GPS = "site_gps", "Site inspection too far from the registered site"
+    CUSTODY_GPS = "custody_gps", "Giver and receiver too far apart at handover"
+    CLOCK_GAP = "clock_gap", "Phone clock too far from the server clock"
+    CUSTODY_TIME_GAP = "custody_time_gap", "Custody gap too long"
+    SEAL_MISMATCH = "seal_mismatch", "Seal number does not match"
+    SEAL_BROKEN = "seal_broken", "Seal reported not intact"
+    SITE_MISMATCH = "site_mismatch", "Site does not match the declaration"
+    BORDERLINE = "borderline", "BORDERLINE result"
+    MANUAL = "manual", "Raised by Q&C"
+
+
+class Hold(AppendOnlyModel):
+    """A HOLD stops the batch moving on until Q&C releases it. Release is a
+    HoldRelease row."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="holds")
+    reason = models.CharField(max_length=30, choices=HoldReason.choices)
+    detail = models.TextField(blank=True)
+    raised_by_id = models.UUIDField(null=True, blank=True)
+    raised_by_name = models.CharField(max_length=255, blank=True)
+    raised_at = models.DateTimeField(default=timezone.now)
+    # From the hold_deadline_days setting. Null while that setting is a
+    # placeholder: the HOLD is still raised, with no deadline.
+    deadline = models.DateTimeField(null=True, blank=True)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        ordering = ["raised_at"]
+
+    @property
+    def is_open(self):
+        return not HoldRelease.objects.filter(hold=self).exists()
+
+
+class HoldRelease(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    hold = models.OneToOneField(Hold, on_delete=models.PROTECT, related_name="release")
+    released_by_id = models.UUIDField()
+    released_by_name = models.CharField(max_length=255, blank=True)
+    reason = models.TextField()
+    released_at = models.DateTimeField(default=timezone.now)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+
+class EvidenceItem(AppendOnlyModel):
+    """One file for one of the 12 evidence package items (the item names are
+    the evidence_package_items setting). A new upload for the same item
+    supersedes the old one."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="evidence_items")
+    item_key = models.CharField(max_length=200)
+    supersedes = models.OneToOneField("self", on_delete=models.PROTECT, null=True, blank=True, related_name="superseded_by")
+    file = models.FileField(
+        upload_to="quality/evidence/%Y/%m/", validators=[FileExtensionValidator(UPLOAD_EXTENSIONS)],
+    )
+    file_sha256 = models.CharField(max_length=64)
+    original_name = models.CharField(max_length=255, blank=True)
+    uploaded_by_id = models.UUIDField()
+    uploaded_by_name = models.CharField(max_length=255, blank=True)
+    on_behalf_of = models.ForeignKey(
+        "organisations.Organisation", on_delete=models.PROTECT, null=True, blank=True, related_name="+",
+    )
+    uploaded_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["uploaded_at"]
+
+
+class EvidenceReview(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    item = models.ForeignKey(EvidenceItem, on_delete=models.PROTECT, related_name="reviews")
+    verified = models.BooleanField()
+    note = models.TextField(blank=True)
+    reviewed_by_id = models.UUIDField()
+    reviewed_by_name = models.CharField(max_length=255, blank=True)
+    reviewed_at = models.DateTimeField(default=timezone.now)
+    rule_version = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        ordering = ["reviewed_at"]
+
+
+class EvidenceSignOff(AppendOnlyModel):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.OneToOneField(Batch, on_delete=models.PROTECT, related_name="evidence_sign_off")
+    decision = models.ForeignKey(QualityDecision, on_delete=models.PROTECT, related_name="+")
+    items = models.JSONField(default=list, help_text="[{item_key, evidence_item_id, file_sha256}]")
+    seal_number = models.CharField(max_length=60)
+    signed_by_id = models.UUIDField()
+    signed_by_name = models.CharField(max_length=255, blank=True)
+    signed_at = models.DateTimeField(default=timezone.now)
+    rule_version = models.CharField(max_length=20)

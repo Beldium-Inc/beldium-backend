@@ -206,9 +206,23 @@ def certificate_display_status(cert):
     return "valid"
 
 
+def _certificate_sample_reference(cert):
+    if cert.sample_id:
+        return cert.sample.reference
+    record = cert.batch.sampling_records.order_by("-server_time").first() if cert.batch_id else None
+    return record.sample_reference if record else ""
+
+
+def _certificate_material(cert):
+    if cert.sample_id:
+        return cert.sample.material
+    return cert.batch.mineral_code if cert.batch_id else ""
+
+
 class CertificateSerializer(serializers.ModelSerializer):
-    sample_reference = serializers.CharField(source="sample.reference", read_only=True)
-    material = serializers.CharField(source="sample.material", read_only=True)
+    sample_reference = serializers.SerializerMethodField()
+    material = serializers.SerializerMethodField()
+    batch_reference = serializers.CharField(source="batch.reference", read_only=True, default="")
     display_status = serializers.SerializerMethodField()
     legacy_label = serializers.SerializerMethodField()
 
@@ -217,9 +231,19 @@ class CertificateSerializer(serializers.ModelSerializer):
         fields = [
             "id", "reference", "sample", "sample_reference", "material", "issued_at",
             "issued_by", "valid_until", "status", "verification_hash", "scans", "is_legacy", "rule_version",
+            "batch", "batch_reference", "seal_number", "quantity_kg",
             "display_status", "legacy_label",
         ]
-        read_only_fields = ["id", "reference", "issued_at", "verification_hash", "scans", "is_legacy", "rule_version"]
+        read_only_fields = [
+            "id", "reference", "issued_at", "verification_hash", "scans", "is_legacy", "rule_version",
+            "batch", "seal_number", "quantity_kg",
+        ]
+
+    def get_sample_reference(self, obj):
+        return _certificate_sample_reference(obj)
+
+    def get_material(self, obj):
+        return _certificate_material(obj)
 
     def get_display_status(self, obj):
         return certificate_display_status(obj)
@@ -237,15 +261,17 @@ class CertificateVerificationSerializer(serializers.ModelSerializer):
     ``revoked`` or ``not_verified`` (no expiry date, or not active).
     """
 
-    sample_reference = serializers.CharField(source="sample.reference", read_only=True)
-    material = serializers.CharField(source="sample.material", read_only=True)
+    sample_reference = serializers.SerializerMethodField()
+    material = serializers.SerializerMethodField()
+    batch_reference = serializers.CharField(source="batch.reference", read_only=True, default="")
     verification = serializers.SerializerMethodField()
     valid = serializers.SerializerMethodField()
 
     class Meta:
         model = m.Certificate
         fields = [
-            "reference", "sample_reference", "material", "issued_at", "valid_until", "status", "scans",
+            "reference", "sample_reference", "batch_reference", "seal_number", "quantity_kg", "material",
+            "issued_at", "valid_until", "status", "scans",
             "is_legacy", "verification", "valid", "legacy_label", "checked_at",
         ]
 
@@ -254,6 +280,12 @@ class CertificateVerificationSerializer(serializers.ModelSerializer):
 
     def get_verification(self, obj):
         return certificate_display_status(obj)
+
+    def get_sample_reference(self, obj):
+        return _certificate_sample_reference(obj)
+
+    def get_material(self, obj):
+        return _certificate_material(obj)
 
     def get_legacy_label(self, obj):
         return LEGACY_LABEL if obj.is_legacy else None

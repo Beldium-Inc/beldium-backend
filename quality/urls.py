@@ -1,7 +1,7 @@
 from django.urls import path
 from rest_framework.routers import DefaultRouter
 
-from quality import views
+from quality import batch_views, views
 
 router = DefaultRouter()
 router.register("applications", views.QualityApplicationViewSet, basename="quality-application")
@@ -15,6 +15,8 @@ router.register("role-assignments", views.QualityRoleAssignmentViewSet, basename
 router.register("audit-log", views.QualityAuditLogViewSet, basename="quality-audit-log")
 router.register("settings", views.QualitySettingViewSet, basename="quality-setting")
 router.register("notifications", views.QualityNotificationViewSet, basename="quality-notification")
+router.register("batches", batch_views.BatchViewSet, basename="quality-batch")
+router.register("second-approvals", batch_views.SecondApprovalViewSet, basename="quality-second-approval")
 
 urlpatterns = [
     path("me/", views.SummaryView.as_view(), {"kind": "me"}, name="quality-me"),

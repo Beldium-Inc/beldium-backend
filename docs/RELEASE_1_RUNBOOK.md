@@ -154,6 +154,8 @@ value, the date it takes effect, and the reason (quote the Q&C letter).
 
 custody time gap, HOLD deadline, the two GPS tolerances, phone clock gap,
 BORDERLINE rule per parameter, mineral codes, seal and assignment prefixes,
-ID sequence rules. Also: confirm David as the second approver for uploads on
-behalf of a company, and whether the laboratory may ever see party names.
-The FAIL dispute step is not built and must not be until Q&C sends the rule.
+ID sequence rules, the 12 evidence package item names, and the second
+approver's email (David is proposed, not confirmed). Also: whether the
+laboratory may ever see party names. The FAIL dispute step is not built and
+must not be until Q&C sends the rule. The full list, with what each one
+blocks, is in docs/QC_T01_TESTING.md section 5.

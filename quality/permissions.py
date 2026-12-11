@@ -146,3 +146,43 @@ class SecondStepSetUp:
 
     def has_object_permission(self, request, view, obj):
         return True
+
+
+def organisations_for(user, *codes):
+    """Ids of the organisations in which the user holds any of these role
+    codes. Stored assignments name their organisation. A user still on the
+    old derivation counts for the organisation they are an active member of."""
+    from quality import services
+
+    if not user or not getattr(user, "is_authenticated", False) or not user.is_active:
+        return set()
+    if uses_stored_roles(user):
+        return {
+            assignment.organisation_id for assignment in active_assignments(user)
+            if assignment.role_id in codes and assignment.organisation_id
+        }
+    if _legacy_codes(user) & set(codes):
+        org = services.user_organisation(user)
+        return {org.id} if org else set()
+    return set()
+
+
+def organisation_holds_role(organisation, code):
+    """True when a verified organisation has someone who holds this role
+    there, so it can be named for work that needs the role."""
+    from organisations.models import OrganisationMembership, OrganisationType
+    from quality.models import QualityRoleAssignment, RoleAssignmentStatus
+
+    if organisation is None or organisation.verification_status != "verified":
+        return False
+    today = _today()
+    stored = QualityRoleAssignment.objects.filter(
+        organisation=organisation, role_id=code, status=RoleAssignmentStatus.ACTIVE, valid_from__lte=today,
+    ).filter(Q(valid_to__isnull=True) | Q(valid_to__gte=today))
+    if stored.exists():
+        return True
+    # Organisations whose people are still on the old derivation.
+    legacy_type = {r.LAB: OrganisationType.LABORATORY, r.INS: OrganisationType.INSPECTION_BODY}.get(code)
+    if legacy_type and organisation.organisation_type == legacy_type:
+        return OrganisationMembership.objects.filter(organisation=organisation, is_active=True).exists()
+    return False

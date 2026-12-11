@@ -15,6 +15,10 @@ from quality.models import (
 )
 from quality.test_access import QualityAccessBase
 
+# The seeded rule version in force, and the one a settings change starts.
+# Version 1 is the Release 1 seed; migration 0016 starts version 2.
+CURRENT, NEXT = "2", "3"
+
 
 class DecisionsKeepTheirRuleVersionTests(QualityAccessBase):
     def enter_result(self, user, value="97"):
@@ -23,24 +27,22 @@ class DecisionsKeepTheirRuleVersionTests(QualityAccessBase):
             self.url("quality-sample-result", self.sample.pk, self.sample.results[0]["id"]), {"value": value}, format="json",
         )
 
-    def test_result_verdict_review_and_certificate_store_the_version(self):
+    def test_result_verdict_and_review_store_the_version(self):
         self.request_test(laboratory=self.lab_one)
         response = self.enter_result(self.lab1)
         self.assertEqual(response.status_code, 200, response.content)
         self.sample.refresh_from_db()
-        self.assertEqual(self.sample.results[0]["rule_version"], "1")
-        self.assertEqual(self.sample.audit[-1]["rule_version"], "1")
+        self.assertEqual(self.sample.results[0]["rule_version"], CURRENT)
+        self.assertEqual(self.sample.audit[-1]["rule_version"], CURRENT)
 
         self.as_user(self.operator)
         self.client.post(self.url("quality-sample-review", self.sample.pk), {"verdict": "pass"}, format="json")
-        self.client.post(self.url("quality-sample-certificate", self.sample.pk))
         self.sample.refresh_from_db()
         by_action = {entry["action"]: entry for entry in self.sample.audit}
-        self.assertEqual(by_action["reviewed"]["rule_version"], "1")
-        self.assertEqual(by_action["certified"]["rule_version"], "1")
-        for action in ("sample.result", "sample.review", "sample.certificate"):
+        self.assertEqual(by_action["reviewed"]["rule_version"], CURRENT)
+        for action in ("sample.result", "sample.review"):
             entry = QualityAuditEntry.objects.get(action=action, outcome=AuditOutcome.SUCCESS)
-            self.assertEqual(entry.rule_version, "1", action)
+            self.assertEqual(entry.rule_version, CURRENT, action)
 
     def test_a_decision_after_a_settings_change_uses_the_new_version(self):
         self.request_test(laboratory=self.lab_one)
@@ -50,7 +52,7 @@ class DecisionsKeepTheirRuleVersionTests(QualityAccessBase):
         )
         self.enter_result(self.lab1)
         self.sample.refresh_from_db()
-        self.assertEqual(self.sample.results[0]["rule_version"], "2")
+        self.assertEqual(self.sample.results[0]["rule_version"], NEXT)
 
     def test_a_pending_change_does_not_move_the_version_yet(self):
         rules.change(
@@ -60,7 +62,7 @@ class DecisionsKeepTheirRuleVersionTests(QualityAccessBase):
         self.request_test(laboratory=self.lab_one)
         self.enter_result(self.lab1)
         self.sample.refresh_from_db()
-        self.assertEqual(self.sample.results[0]["rule_version"], "1")
+        self.assertEqual(self.sample.results[0]["rule_version"], CURRENT)
 
     def test_manual_rejection_and_revocation_store_the_version(self):
         self.as_user(self.operator)
@@ -68,8 +70,8 @@ class DecisionsKeepTheirRuleVersionTests(QualityAccessBase):
         self.assertEqual(response.status_code, 200, response.content)
         self.sample.refresh_from_db()
         self.assertEqual(self.sample.status, SampleStatus.REJECTED)
-        self.assertEqual(self.sample.audit[-1]["rule_version"], "1")
-        self.assertEqual(QualityAuditEntry.objects.get(action="sample.partial_update").rule_version, "1")
+        self.assertEqual(self.sample.audit[-1]["rule_version"], CURRENT)
+        self.assertEqual(QualityAuditEntry.objects.get(action="sample.partial_update").rule_version, CURRENT)
 
     def test_refused_decisions_are_logged_with_the_version(self):
         self.request_test(laboratory=self.lab_one)
@@ -82,7 +84,7 @@ class DecisionsKeepTheirRuleVersionTests(QualityAccessBase):
         self.assertEqual(response.status_code, 404)
         refused = QualityAuditEntry.objects.filter(outcome=AuditOutcome.REFUSED)
         self.assertEqual(refused.count(), 2)
-        self.assertEqual(set(refused.values_list("rule_version", flat=True)), {"1"})
+        self.assertEqual(set(refused.values_list("rule_version", flat=True)), {CURRENT})
         self.sample.refresh_from_db()
         self.assertFalse(self.sample.quality_review)
         self.assertEqual(self.sample.results[0]["value"], "")

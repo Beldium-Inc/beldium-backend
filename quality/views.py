@@ -105,6 +105,7 @@ class AtomicViewSet(viewsets.GenericViewSet):
             before=detail.get("before") if outcome == m.AuditOutcome.SUCCESS else None,
             after=detail.get("after") if outcome == m.AuditOutcome.SUCCESS else None,
             request=self.request,
+            batch_id=detail.get("batch_id", ""),
             # Every audited action, decisions included, keeps the rule
             # version that was in force when it was taken.
             rule_version=rules.current_rule_version(),
@@ -744,33 +745,19 @@ class SampleViewSet(
     def certificate(self, request, pk=None):
         if not services.can_decide(request.user):
             raise PermissionDenied("Only Beldium quality operators may issue certificates.")
-        sample = self.get_object()
-        if sample.status != m.SampleStatus.REVIEWED:
-            raise ConflictError("Only reviewed samples can be certified.")
-        blockers = services.certificate_blockers(sample)
-        if blockers:
-            raise ConflictError(" ".join(blockers))
-        # Validity is a Q&C setting (decision 4), read at the moment of issue.
-        validity_days = rules.get("certificate_validity_days")
-        cert = m.Certificate.objects.create(
-            sample=sample,
-            issued_by=services.actor_label(request.user),
-            valid_until=timezone.now() + timezone.timedelta(days=validity_days),
-            verification_hash=services.gen_hash(sample.reference, "certificate"),
-            rule_version=rules.current_rule_version(),
+        self.get_object()  # scope and legacy checks still answer first
+        # A certificate needs the 12 item evidence package and a plain PASS,
+        # which only the batch flow has. This old route issues no more
+        # certificates. Use /quality/batches/{id}/certificate/.
+        raise ConflictError(
+            "Certificates are now issued from a batch, after the evidence package is complete.",
+            code="certificate_requires_batch",
         )
-        services.transition_sample(sample, m.SampleStatus.CERTIFIED)
-        sample.audit = [*sample.audit, services.audit_entry(
-            request.user, "certified", cert.reference, rule_version=cert.rule_version,
-        )]
-        sample.save(update_fields=["status", "audit", "updated_at"])
-        _notify_users([sample.registered_by, *_organisation_users(sample.buyer_organisation)], "Certificate issued", f"{cert.reference} was issued for {sample.reference}.", "certificate_issued", sample=sample, certificate=cert)
-        return Response(s.CertificateSerializer(cert).data, status=status.HTTP_201_CREATED)
 
 
 class CertificateViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, AtomicViewSet):
     audit_record_type = "verification_certificate"
-    queryset = m.Certificate.objects.all().select_related("sample")
+    queryset = m.Certificate.objects.all().select_related("sample", "batch")
     filterset_fields = ["status", "sample"]
     search_fields = ["reference", "sample__reference"]
     http_method_names = ["get", "post", "head", "options"]
@@ -783,11 +770,15 @@ class CertificateViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Atomi
         if role in {"operator", "regulator"}:
             return qs
         if role == "miner" and org:
-            return qs.filter(sample__miner_organisation=org)
+            return qs.filter(Q(sample__miner_organisation=org) | Q(batch__supplier_organisation=org))
         if role == "partner" and org:
+            # The access grid gives partners no certificate read for batches.
             return qs.filter(sample__partner_organisation=org)
         if role == "buyer" and org:
-            return qs.filter(Q(sample__buyer_organisation=org) | Q(sample__buyer_spec__buyer_organisation=org))
+            return qs.filter(
+                Q(sample__buyer_organisation=org) | Q(sample__buyer_spec__buyer_organisation=org)
+                | Q(batch__buyer_spec__buyer_organisation=org)
+            )
         return qs.none()
 
     @action(detail=True, methods=["post"])
@@ -800,7 +791,11 @@ class CertificateViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Atomi
             raise ConflictError("Certificate is already revoked.")
         cert.status = m.CertificateStatus.REVOKED
         cert.save(update_fields=["status", "updated_at"])
-        _notify_users([cert.sample.registered_by, *_organisation_users(cert.sample.buyer_organisation)], "Certificate revoked", f"{cert.reference} was revoked.", "certificate_revoked", sample=cert.sample, certificate=cert)
+        if cert.sample_id:
+            recipients = [cert.sample.registered_by, *_organisation_users(cert.sample.buyer_organisation)]
+        else:
+            recipients = [*_organisation_users(cert.batch.supplier_organisation), *_organisation_users(cert.batch.buyer_spec.buyer_organisation)]
+        _notify_users(recipients, "Certificate revoked", f"{cert.reference} was revoked.", "certificate_revoked", sample=cert.sample, certificate=cert)
         return Response(s.CertificateSerializer(cert).data)
 
 
