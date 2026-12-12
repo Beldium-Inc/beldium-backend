@@ -5,6 +5,8 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 
 from accounts.models import AccountAuditEvent
+from common.scanning import disguised, inspect_upload
+from compliance.direct_uploads import ALLOWED_EXTENSIONS, SNIFFED_TYPES
 from compliance.logistics_documents import LOGISTICS_REQUIRED_DOCUMENT_TYPES, is_logistics_application
 from compliance.models import ApprovalCondition, ConditionEvidence, ApplicationMessage, ApplicationStatus, ComplianceApplication, ComplianceDocument, Personnel, REQUIRED_DOCUMENTS
 from compliance.quality_sections import (
@@ -21,11 +23,35 @@ ALLOWED_CONTENT_TYPES = {
 }
 
 
+UNSUPPORTED_UPLOAD = "Only PDF, Word, JPEG, and PNG files are supported."
+
+
 def validate_upload(value):
+    """Check a vetting upload by its own bytes, not by what the browser says.
+
+    The type the browser sends is chosen by the uploader, so on its own it
+    proves nothing. The file's first bytes must be one of the allowed types,
+    must match the type that was claimed, and must match the file's name.
+    These are the files the vetting desk opens, so a file that pretends to be
+    something else is refused here rather than served later.
+    """
     if value.size > MAX_UPLOAD_SIZE:
         raise serializers.ValidationError("File too large; the maximum size is 10 MB.")
-    if getattr(value, "content_type", None) not in ALLOWED_CONTENT_TYPES:
-        raise serializers.ValidationError("Only PDF, Word, JPEG, and PNG files are supported.")
+    claimed = getattr(value, "content_type", None)
+    if claimed not in ALLOWED_CONTENT_TYPES:
+        raise serializers.ValidationError(UNSUPPORTED_UPLOAD)
+    name = getattr(value, "name", "") or ""
+    extension = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if extension not in ALLOWED_EXTENSIONS:
+        raise serializers.ValidationError(UNSUPPORTED_UPLOAD)
+    inspection = inspect_upload(value)
+    sniffed = inspection["sniffed_type"]
+    if sniffed not in SNIFFED_TYPES[claimed] or disguised(name, sniffed):
+        raise serializers.ValidationError(
+            "This file's contents do not match its type. Upload a PDF, Word, JPEG, or PNG file."
+        )
+    if inspection["scan_status"] == "infected":
+        raise serializers.ValidationError("This file failed the virus scan and was not accepted.")
     return value
 
 

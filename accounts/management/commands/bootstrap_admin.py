@@ -6,17 +6,22 @@ from common.environment_guard import require_safe_environment
 
 
 class Command(BaseCommand):
-    """Creates (or promotes) a superuser from ADMIN_EMAIL/ADMIN_BOOTSTRAP_SECRET.
+    """Creates the superuser from ADMIN_EMAIL/ADMIN_BOOTSTRAP_SECRET.
 
     Exists so you can reach /admin/ without Render shell access. Always syncs
-    the password to ADMIN_BOOTSTRAP_SECRET on every boot — this is also the
+    the password to ADMIN_BOOTSTRAP_SECRET on every boot; this is also the
     recovery path if that password is ever lost: change the env var, redeploy,
-    log in with the new value. If ADMIN_EMAIL already belongs to an existing
-    account (e.g. carried over from the legacy import), this takes it over as
-    the admin login; use a dedicated address if that's not what you want.
+    log in with the new value.
+
+    It never promotes an ordinary account. If ADMIN_EMAIL belongs to an
+    account that is not already staff (for example one someone registered
+    through the app, or one carried over from the legacy import), it stops
+    and changes nothing, because anyone who can register that address would
+    otherwise become a superuser on the next deploy. Use a dedicated address,
+    or promote the account by hand if that is really what you want.
     """
 
-    help = "Create or promote the admin user from ADMIN_EMAIL/ADMIN_BOOTSTRAP_SECRET."
+    help = "Create the admin user, or sync its password, from ADMIN_EMAIL/ADMIN_BOOTSTRAP_SECRET."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -36,6 +41,12 @@ class Command(BaseCommand):
             email=email,
             defaults={"is_staff": True, "is_superuser": True, "is_active": True},
         )
+        if not created and not user.is_staff:
+            self.stderr.write(
+                f"{email} belongs to an existing account that is not staff. "
+                "Refusing to make it an admin; set ADMIN_EMAIL to a dedicated address."
+            )
+            return
         user.is_staff = True
         user.is_superuser = True
         user.is_active = True

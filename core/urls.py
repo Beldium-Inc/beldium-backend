@@ -2,6 +2,13 @@ from django.contrib import admin
 from django.urls import include, path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
+from accounts.admin_login import AdminLoginForm
+
+# The admin asks for the account's authenticator code after the password and
+# limits failed sign-ins (accounts/admin_login.py).
+admin.site.login_form = AdminLoginForm
+admin.site.login_template = "admin/beldium_login.html"
+
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/v1/auth/", include("accounts.urls")),

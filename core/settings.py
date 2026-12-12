@@ -220,6 +220,11 @@ DELETE_TEST_USER_EMAILS = config("DELETE_TEST_USER_EMAILS", default="")
 # bootstrap_admin.py) — the only way to get one without Render shell access.
 ADMIN_EMAIL = config("ADMIN_EMAIL", default="")
 ADMIN_BOOTSTRAP_SECRET = config("ADMIN_BOOTSTRAP_SECRET", default="")
+# The Django admin asks for the account's authenticator code after the
+# password (accounts/admin_login.py). While this is on, an account with no
+# authenticator app set up cannot sign in to the admin at all. Set up the app
+# on the admin account first; turn this off only for that setup.
+ADMIN_SECOND_STEP_REQUIRED = config("ADMIN_SECOND_STEP_REQUIRED", default=True, cast=bool)
 
 # Tests only: MD5 is far faster than the default PBKDF2 hasher, and the suite
 # creates many users. Every other command, and production, keeps the default.
