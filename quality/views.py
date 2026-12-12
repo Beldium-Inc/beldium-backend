@@ -10,7 +10,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
-from common.exceptions import ConflictError, ResourceNotFoundError
+from common.exceptions import AppError, ConflictError, ResourceNotFoundError
 from common.files import serve_stored_file
 import json
 
@@ -105,11 +105,22 @@ class AtomicViewSet(viewsets.GenericViewSet):
             before=detail.get("before") if outcome == m.AuditOutcome.SUCCESS else None,
             after=detail.get("after") if outcome == m.AuditOutcome.SUCCESS else None,
             request=self.request,
+            batch_id=detail.get("batch_id", ""),
+            # Every audited action, decisions included, keeps the rule
+            # version that was in force when it was taken.
+            rule_version=rules.current_rule_version(),
         )
 
     def get_object(self):
         obj = super().get_object()
-        if self.request.method not in {"GET", "HEAD", "OPTIONS"}:
+        if self.request.method not in SAFE_METHODS:
+            # Decision 6: rows carried over from the old system stay read
+            # only. Refused here, so no write action can reach one.
+            if getattr(obj, "is_legacy", False):
+                raise AppError(
+                    "This record was carried over from the old system. It is legacy, not verified, and read only.",
+                    code="legacy_read_only", status_code=403,
+                )
             obj = type(obj).objects.select_for_update().get(pk=obj.pk)
         return obj
 
@@ -475,16 +486,23 @@ class QualityProfessionalApplicationViewSet(
 
 
 PARTY_NAME_FIELDS = ("miner_org", "buyer_org", "miner_organisation", "buyer_organisation")
+# The roles whose people may appear by name to a laboratory. Anyone else in a
+# custody or history entry (a supplier or buyer person, or an entry with no
+# role, such as an old custody event) is shown as HIDDEN_ACTOR, because a
+# person's name or email can name their company.
+NAMED_ACTOR_ROLES = {"operator", "partner"}
+HIDDEN_ACTOR = "Hidden from laboratory"
 
 
 def _hide_party_names(user):
     """Decision 10: the laboratory does not see supplier or buyer names,
-    behind a setting that defaults to hidden."""
+    behind a setting that defaults to hidden. If the setting cannot be read
+    the names stay hidden."""
     if services.derive_role(user) != "partner":
         return False
     try:
         return not rules.get("laboratory_sees_party_names")
-    except rules.RuleNotSet:
+    except (rules.RuleNotSet, KeyError):
         return True
 
 
@@ -493,6 +511,27 @@ def _strip_party_names(row):
         for field in PARTY_NAME_FIELDS:
             if field in row:
                 row[field] = None if field.endswith("organisation") else ""
+        for history in ("custody", "audit"):
+            entries = row.get(history)
+            if not isinstance(entries, list):
+                continue
+            row[history] = [
+                {**entry, "actor": HIDDEN_ACTOR}
+                if isinstance(entry, dict) and entry.get("role") not in NAMED_ACTOR_ROLES else entry
+                for entry in entries
+            ]
+
+
+def _strip_party_names_from_response(request, response):
+    data = getattr(response, "data", None)
+    if data is not None and response.status_code < 400 and _hide_party_names(request.user):
+        # A paged list has count and results. A single sample also has a
+        # results field (its test results), so count tells them apart.
+        paged = isinstance(data, dict) and "count" in data and "results" in data
+        rows = data["results"] if paged else data
+        for row in rows if isinstance(rows, list) else [rows]:
+            _strip_party_names(row)
+    return response
 
 
 class SampleViewSet(
@@ -507,15 +546,7 @@ class SampleViewSet(
 
     def finalize_response(self, request, response, *args, **kwargs):
         response = super().finalize_response(request, response, *args, **kwargs)
-        data = getattr(response, "data", None)
-        if data is not None and response.status_code < 400 and _hide_party_names(request.user):
-            # A paged list has count and results. A single sample also has a
-            # results field (its test results), so count tells them apart.
-            paged = isinstance(data, dict) and "count" in data and "results" in data
-            rows = data["results"] if paged else data
-            for row in rows if isinstance(rows, list) else [rows]:
-                _strip_party_names(row)
-        return response
+        return _strip_party_names_from_response(request, response)
 
     def get_serializer_class(self):
         if self.action == "create":
@@ -577,7 +608,10 @@ class SampleViewSet(
             # requests and results.
             services.require_role(request.user, "operator")
             services.transition_sample(sample, new_status)
-            sample.audit = [*sample.audit, services.audit_entry(request.user, "status_changed", f"Status set to {new_status}")]
+            sample.audit = [*sample.audit, services.audit_entry(
+                request.user, "status_changed", f"Status set to {new_status}",
+                rule_version=rules.current_rule_version(),
+            )]
             sample.save(update_fields=["status", "audit", "updated_at"])
         return Response(s.SampleSerializer(sample).data)
 
@@ -594,6 +628,8 @@ class SampleViewSet(
             "id": services.new_id(),
             "at": timezone.now().isoformat(),
             "actor": services.actor_label(request.user),
+            # Kept so a laboratory view can hide supplier people (decision 10).
+            "role": services.derive_role(request.user) or "",
             "location": data.get("location", ""),
             "action": data["action"],
             "seal_intact": data.get("seal_intact", True),
@@ -659,8 +695,11 @@ class SampleViewSet(
         if "value" in serializer.validated_data:
             item["value"] = serializer.validated_data["value"]
         item["verdict"] = services.limit_verdict(item.get("limit", {}), item.get("value"))
+        # The verdict on each result is a decision, so it keeps its rule version.
+        item["rule_version"] = rules.current_rule_version()
         sample.audit = [*sample.audit, services.audit_entry(
             request.user, "result_updated", f"{item.get('analyte', 'Result')} -> {item['verdict']}",
+            rule_version=item["rule_version"],
         )]
         sample.save(update_fields=["results", "audit", "updated_at"])
         _notify_users([sample.registered_by, *_operators()], "Test result updated", f"{item.get('analyte', 'Result')} is {item['verdict']}.", "test_verdict", sample=sample)
@@ -695,7 +734,10 @@ class SampleViewSet(
             "rule_version": rules.current_rule_version(),
         }
         services.transition_sample(sample, m.SampleStatus.REVIEWED if data["verdict"] != m.ResultVerdict.FAIL else m.SampleStatus.REJECTED)
-        sample.audit = [*sample.audit, services.audit_entry(request.user, "reviewed", f"Verdict: {data['verdict']}")]
+        sample.audit = [*sample.audit, services.audit_entry(
+            request.user, "reviewed", f"Verdict: {data['verdict']}",
+            rule_version=sample.quality_review["rule_version"],
+        )]
         sample.save(update_fields=["quality_review", "status", "audit", "updated_at"])
         return Response(s.SampleSerializer(sample).data)
 
@@ -703,31 +745,19 @@ class SampleViewSet(
     def certificate(self, request, pk=None):
         if not services.can_decide(request.user):
             raise PermissionDenied("Only Beldium quality operators may issue certificates.")
-        sample = self.get_object()
-        if sample.status != m.SampleStatus.REVIEWED:
-            raise ConflictError("Only reviewed samples can be certified.")
-        blockers = services.certificate_blockers(sample)
-        if blockers:
-            raise ConflictError(" ".join(blockers))
-        # Validity is a Q&C setting (decision 4), read at the moment of issue.
-        validity_days = rules.get("certificate_validity_days")
-        cert = m.Certificate.objects.create(
-            sample=sample,
-            issued_by=services.actor_label(request.user),
-            valid_until=timezone.now() + timezone.timedelta(days=validity_days),
-            verification_hash=services.gen_hash(sample.reference, "certificate"),
-            rule_version=rules.current_rule_version(),
+        self.get_object()  # scope and legacy checks still answer first
+        # A certificate needs the 12 item evidence package and a plain PASS,
+        # which only the batch flow has. This old route issues no more
+        # certificates. Use /quality/batches/{id}/certificate/.
+        raise ConflictError(
+            "Certificates are now issued from a batch, after the evidence package is complete.",
+            code="certificate_requires_batch",
         )
-        services.transition_sample(sample, m.SampleStatus.CERTIFIED)
-        sample.audit = [*sample.audit, services.audit_entry(request.user, "certified", cert.reference)]
-        sample.save(update_fields=["status", "audit", "updated_at"])
-        _notify_users([sample.registered_by, *_organisation_users(sample.buyer_organisation)], "Certificate issued", f"{cert.reference} was issued for {sample.reference}.", "certificate_issued", sample=sample, certificate=cert)
-        return Response(s.CertificateSerializer(cert).data, status=status.HTTP_201_CREATED)
 
 
 class CertificateViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, AtomicViewSet):
     audit_record_type = "verification_certificate"
-    queryset = m.Certificate.objects.all().select_related("sample")
+    queryset = m.Certificate.objects.all().select_related("sample", "batch")
     filterset_fields = ["status", "sample"]
     search_fields = ["reference", "sample__reference"]
     http_method_names = ["get", "post", "head", "options"]
@@ -740,11 +770,15 @@ class CertificateViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Atomi
         if role in {"operator", "regulator"}:
             return qs
         if role == "miner" and org:
-            return qs.filter(sample__miner_organisation=org)
+            return qs.filter(Q(sample__miner_organisation=org) | Q(batch__supplier_organisation=org))
         if role == "partner" and org:
+            # The access grid gives partners no certificate read for batches.
             return qs.filter(sample__partner_organisation=org)
         if role == "buyer" and org:
-            return qs.filter(Q(sample__buyer_organisation=org) | Q(sample__buyer_spec__buyer_organisation=org))
+            return qs.filter(
+                Q(sample__buyer_organisation=org) | Q(sample__buyer_spec__buyer_organisation=org)
+                | Q(batch__buyer_spec__buyer_organisation=org)
+            )
         return qs.none()
 
     @action(detail=True, methods=["post"])
@@ -757,7 +791,11 @@ class CertificateViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, Atomi
             raise ConflictError("Certificate is already revoked.")
         cert.status = m.CertificateStatus.REVOKED
         cert.save(update_fields=["status", "updated_at"])
-        _notify_users([cert.sample.registered_by, *_organisation_users(cert.sample.buyer_organisation)], "Certificate revoked", f"{cert.reference} was revoked.", "certificate_revoked", sample=cert.sample, certificate=cert)
+        if cert.sample_id:
+            recipients = [cert.sample.registered_by, *_organisation_users(cert.sample.buyer_organisation)]
+        else:
+            recipients = [*_organisation_users(cert.batch.supplier_organisation), *_organisation_users(cert.batch.buyer_spec.buyer_organisation)]
+        _notify_users(recipients, "Certificate revoked", f"{cert.reference} was revoked.", "certificate_revoked", sample=cert.sample, certificate=cert)
         return Response(s.CertificateSerializer(cert).data)
 
 
@@ -765,8 +803,21 @@ class BuyerSpecViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.
     audit_record_type = "buyer_spec"
     queryset = m.BuyerSpec.objects.all()
     serializer_class = s.BuyerSpecSerializer
-    search_fields = ["name", "buyer_org", "material"]
     http_method_names = ["get", "post", "patch", "head", "options"]
+
+    @property
+    def search_fields(self):
+        # A laboratory cannot search by buyer name, or it could find out
+        # whose spec it is by trying names one at a time.
+        request = getattr(self, "request", None)
+        if request is not None and _hide_party_names(request.user):
+            return ["name", "material"]
+        return ["name", "buyer_org", "material"]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        # A laboratory may read the limits of a spec, but not whose spec it is.
+        response = super().finalize_response(request, response, *args, **kwargs)
+        return _strip_party_names_from_response(request, response)
 
     def get_queryset(self):
         qs = self.queryset

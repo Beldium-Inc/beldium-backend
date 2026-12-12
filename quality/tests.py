@@ -193,16 +193,19 @@ class SampleWorkflowTests(APITestCase):
         resp = self.client.post(reverse("quality-sample-certificate", args=[sample_id]))
         self.assertEqual(resp.status_code, 403)
 
+        # Changed on purpose: the old sample route issues no certificates,
+        # because a certificate needs the batch evidence package.
         self.client.force_authenticate(self.operator)
         resp = self.client.post(reverse("quality-sample-certificate", args=[sample_id]))
-        self.assertEqual(resp.status_code, 201, resp.content)
-        cert_id = resp.data["id"]
-        self.assertEqual(resp.data["status"], "active")
-        self.assertIsNotNone(resp.data["valid_until"])
+        self.assertEqual(resp.status_code, 409, resp.content)
+        self.assertEqual(resp.data["error"]["code"], "certificate_requires_batch")
+        self.assertEqual(Sample.objects.get(pk=sample_id).status, SampleStatus.REVIEWED)
 
-        sample = Sample.objects.get(pk=sample_id)
-        self.assertEqual(sample.status, SampleStatus.CERTIFIED)
-        cert = Certificate.objects.get(pk=cert_id)
+        # The public check and revoke still work on certificates that exist.
+        cert = Certificate.objects.create(
+            sample_id=sample_id, verification_hash="flow-test-hash", valid_until=timezone.now() + timezone.timedelta(days=90),
+        )
+        cert_id = cert.pk
 
         self.client.force_authenticate(user=None)
         resp = self.client.get(reverse("quality-certificate-verify", args=[cert.verification_hash]))

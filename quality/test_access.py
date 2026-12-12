@@ -293,7 +293,8 @@ class ReviewAndCertificateGateTests(QualityAccessBase):
         for user in (self.lab1, self.miner_a, self.regulator):
             self.as_user(user)
             self.assertEqual(self.client.post(self.url("quality-sample-certificate", self.sample.id)).status_code, 403)
-        self.assertEqual(self.certify().status_code, 201)
+        # Changed on purpose: the old sample route issues no certificates.
+        self.assertEqual(self.certify().status_code, 409)
 
 
 class DashboardAccessTests(QualityAccessBase):

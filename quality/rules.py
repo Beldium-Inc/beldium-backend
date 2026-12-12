@@ -49,7 +49,16 @@ SEED = [
      "Q&C Partner", None, "TODO(Q&C Partner): prefix not defined yet."),
     ("id_sequence_rule", "ID sequence rules", "", m.SettingValueType.JSON,
      "Q&C Partner", None, "TODO(Q&C Partner): rules not defined yet."),
+    # Added for the T-01 batch flow (migration 0016).
+    ("evidence_package_items", "The 12 evidence package items", "", m.SettingValueType.TEXT_LIST,
+     "Q&C Partner", None, "TODO(Q&C Partner): send the 12 item checklist. Exactly 12 names."),
+    ("second_approver_email", "Second approver for decisions and uploads on behalf of a company", "",
+     m.SettingValueType.TEXT, "Q&C Partner", None,
+     "Decision 3. TODO(Q&C Partner): David is proposed for the pilot, not confirmed. Enter his account email once confirmed."),
 ]
+
+# Settings whose value has a fixed length that was decided, not guessed.
+EXACT_LENGTH = {"evidence_package_items": 12}
 
 
 def _effective_change(setting_key, at=None):
@@ -119,6 +128,8 @@ def change(setting, *, value, effective_from, reason, user):
     if effective_from < now - timezone.timedelta(minutes=1):
         raise AppError("The effective date cannot be in the past.", code="effective_date_in_past")
     cleaned = validate_value(setting.value_type, value)
+    if cleaned is not None and setting.key in EXACT_LENGTH and len(cleaned) != EXACT_LENGTH[setting.key]:
+        cleaned = None
     if cleaned is None:
         raise AppError("That value is not allowed for this setting.", code="value_out_of_range")
     if m.QualitySettingChange.objects.filter(setting=setting, effective_from__gt=now).exists():

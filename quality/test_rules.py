@@ -21,7 +21,8 @@ class SeedTests(QualityAccessBase):
         self.assertEqual(rules.get("sampling_distance_limit_m"), 500)
         self.assertEqual(rules.get("expiry_alert_days"), [90, 60, 30])
         self.assertIs(rules.get("laboratory_sees_party_names"), False)
-        self.assertEqual(rules.current_rule_version(), "1")
+        # Version 2 since migration 0016 added two placeholder settings.
+        self.assertEqual(rules.current_rule_version(), "2")
 
     def test_placeholders_refuse_to_run(self):
         for key in ("custody_time_gap_minutes", "hold_deadline_days", "borderline_rule", "mineral_codes",
@@ -63,7 +64,7 @@ class SettingsApiTests(QualityAccessBase):
             self.as_user(user)
             response = self.client.get(self.list_url)
             self.assertEqual(response.status_code, 200, user.email)
-            self.assertEqual(response.data["rule_version"], "1")
+            self.assertEqual(response.data["rule_version"], "2")
             row = next(item for item in response.data["results"] if item["setting_key"] == "hold_deadline_days")
             self.assertTrue(row["is_placeholder"])
         for user in (self.admin, self.lab1, self.miner_a, self.regulator, self.nobody):
@@ -75,7 +76,7 @@ class SettingsApiTests(QualityAccessBase):
             self.assertEqual(self.post_change(user).status_code, 403, user.email)
         response = self.post_change(self.operator)
         self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(response.data["rule_version"], "2")
+        self.assertEqual(response.data["rule_version"], "3")
         # Not in force yet.
         self.assertEqual(rules.get("certificate_validity_days"), 90)
         self.assertEqual(rules.get("certificate_validity_days", at=timezone.now() + timedelta(days=2)), 120)
@@ -118,16 +119,13 @@ class DecisionsUseSettingsTests(QualityAccessBase):
         self.client.post(reverse("quality-sample-review", args=[self.sample.pk]), {"verdict": "pass"}, format="json")
         return self.client.post(reverse("quality-sample-certificate", args=[self.sample.pk]))
 
-    def test_certificate_uses_validity_setting_and_stores_rule_version(self):
-        before = timezone.now()
+    def test_review_stores_rule_version_and_old_route_issues_no_certificate(self):
+        # Changed on purpose: certificates come from the batch flow now. The
+        # 90 day validity is tested in quality/test_batch_flow.py.
         response = self.certify()
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(response.data["rule_version"], "1")
-        from django.utils.dateparse import parse_datetime
-        valid_until = parse_datetime(response.data["valid_until"])
-        self.assertAlmostEqual((valid_until - before).total_seconds() / 86400, 90, delta=0.01)
+        self.assertEqual(response.status_code, 409, response.data)
         self.sample.refresh_from_db()
-        self.assertEqual(self.sample.quality_review["rule_version"], "1")
+        self.assertEqual(self.sample.quality_review["rule_version"], rules.current_rule_version())
 
     def test_laboratory_does_not_see_party_names_by_default(self):
         self.request_test(laboratory=self.lab_one)
