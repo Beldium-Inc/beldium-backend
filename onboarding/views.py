@@ -162,7 +162,7 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
                 application.organisation.save(update_fields=["participant_subtype", "updated_at"])
                 fields.append("participant_subtype")
         if section == "company":
-            services.sync_company_profile(application.organisation, value)
+            services.sync_company_profile(application.organisation, value, request.user)
         application.save(update_fields=fields)
         record_event(request, "participant.section_saved", organisation=application.organisation, section=section)
         return Response(self.get_serializer(application).data)

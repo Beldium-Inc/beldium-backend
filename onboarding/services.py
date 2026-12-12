@@ -8,6 +8,7 @@ from onboarding.models import ParticipantApplication, RegulatorAccessRequest
 from onboarding.participants import TYPE_FOR_SECTOR
 from organisations import rights
 from organisations.audit import record_event
+from organisations.identity_lock import refuse_verified_change
 from organisations.models import (
     MembershipRole,
     Organisation,
@@ -88,8 +89,9 @@ COMPANY_PROFILE_FIELDS = {
 }
 
 
-def sync_company_profile(organisation, company):
+def sync_company_profile(organisation, company, user=None):
     changed = []
+    proposed = {}
     for answer, field in COMPANY_PROFILE_FIELDS.items():
         if answer not in company:
             continue
@@ -101,6 +103,12 @@ def sync_company_profile(organisation, company):
         max_length = Organisation._meta.get_field(field).max_length
         if max_length:
             value = value[:max_length]
+        proposed[field] = value
+    # A verified company's identity is what the vetting desk checked; a
+    # new draft application must not rewrite it (same rule as the
+    # organisation update endpoint).
+    refuse_verified_change(organisation, user, proposed)
+    for field, value in proposed.items():
         if getattr(organisation, field) != value:
             setattr(organisation, field, value)
             changed.append(field)

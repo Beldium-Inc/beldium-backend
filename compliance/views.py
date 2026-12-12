@@ -41,6 +41,7 @@ from compliance.signatory import mismatch_message, names_match
 from common.exceptions import AppError, ConflictError
 from common.files import serve_stored_file
 from organisations.models import MembershipRole
+from organisations.identity_lock import refuse_verified_change
 
 
 EDIT_ROLES = {MembershipRole.OWNER, MembershipRole.ADMIN, MembershipRole.COMPLIANCE_MANAGER}
@@ -182,6 +183,17 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
         serializer = OrganisationSectionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.data["data"]
+        # A verified company's identity is what the vetting desk checked; a
+        # new draft application must not rewrite it (same rule as the
+        # organisation update endpoint).
+        refuse_verified_change(application.organisation, request.user, {
+            "name": data["name"],
+            "registration_number": data["registration_number"],
+            "tax_identifier": data["tax_identifier"],
+            "address": data["registered_address"],
+            "country": data["country"],
+            "state": data["state"],
+        })
         application.organisation_profile = data
         application.organisation_profile["year_established"] = data["year_established"]
         application.save(update_fields=["organisation_profile", "updated_at"])
@@ -279,6 +291,13 @@ class ComplianceApplicationViewSet(viewsets.ModelViewSet):
     def _apply_quality_organisation(self, application, data):
         """Write the Q&C organisation details through to the Organisation record."""
         organisation = application.organisation
+        refuse_verified_change(organisation, self.request.user, {
+            "name": data["legal_name"],
+            "registration_number": data["registration_number"],
+            "tax_identifier": data["tax_identifier"],
+            "address": data["registered_address"],
+            "country": data["country"],
+        })
         registers_as = QUALITY_ORGANISATION_TYPES[data["organisation_type"]]
         # Only the platform may change an organisation's type once it is set
         # (see organisation_section); a later edit of the Q&C type keeps the
