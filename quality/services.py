@@ -1,4 +1,5 @@
 import hashlib
+import math
 import secrets
 import uuid
 
@@ -227,12 +228,13 @@ def require_role(user, *roles):
 
 
 def parse_number(value):
-    if value in {"", None}:
+    if value is None or value == "":
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def certificate_blockers(sample):
@@ -265,6 +267,10 @@ def limit_verdict(limit, measured):
         return "pending"
     minimum = parse_number(limit.get("min"))
     maximum = parse_number(limit.get("max"))
+    if (limit.get("min") not in (None, "") and minimum is None) or (
+        limit.get("max") not in (None, "") and maximum is None
+    ):
+        return "pending"
     if minimum is not None and value < minimum:
         return "fail"
     if maximum is not None and value > maximum:
