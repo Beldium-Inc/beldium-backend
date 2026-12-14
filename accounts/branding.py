@@ -18,6 +18,11 @@ BRANDS = {
     "logistics": "Beldium Logistics Compliance",
     "marketplace": "Beldium Marketplace Compliance",
 }
+OPERATOR_BRANDS = {
+    "mining": "Beldium Mining", "processing": "Beldium Processing", "export": "Beldium Export",
+    "quality": "Beldium Quality & Control", "warehousing": "Beldium Warehousing",
+    "logistics": "Beldium Logistics", "marketplace": "Beldium Marketplace",
+}
 # Used when no sector is known yet, for example a verification code sent
 # before the person has chosen or joined anything. Never guesses a sector.
 NEUTRAL_BRAND = "Beldium"
@@ -45,7 +50,27 @@ def sector_for_user(user):
 
 
 def brand_for_user(user):
-    return brand_for_sector(sector_for_user(user))
+    from organisations.models import OrganisationType
+
+    sector = sector_for_user(user)
+    operator_types = {
+        OrganisationType.MINING_COMPANY, OrganisationType.LOGISTICS_COMPANY,
+        OrganisationType.PROCESSING_COMPANY, OrganisationType.WAREHOUSE_OPERATOR,
+        OrganisationType.EXPORTER, OrganisationType.MARKET_PARTICIPANT,
+    }
+    if getattr(user, "portal", "") in {"miner", "logistics"}:
+        return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
+    if user and user.organisation_memberships.filter(is_active=True, organisation__organisation_type__in=operator_types).exists():
+        return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
+    return brand_for_sector(sector)
+
+
+def brand_for_organisation(organisation, sector):
+    from organisations.models import SECTOR_FOR_TYPE
+
+    if organisation and organisation.organisation_type in SECTOR_FOR_TYPE:
+        return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
+    return brand_for_sector(sector)
 
 
 def sector_portal_url(sector):
@@ -53,6 +78,17 @@ def sector_portal_url(sector):
     if sector == "quality" and getattr(settings, "QUALITY_PORTAL_URL", ""):
         return settings.QUALITY_PORTAL_URL
     return settings.FRONTEND_URL
+
+
+def onboarding_link(user):
+    sector = sector_for_user(user)
+    path = getattr(user, "registration_path", "") or ""
+    if getattr(user, "portal", "") == "logistics":
+        suffix = {"organisation": "/application", "independent": "/independent/onboarding", "join": "/portal"}.get(path, "/auth")
+        return f"{settings.LOGISTICS_PORTAL_URL.rstrip('/')}{suffix}"
+    if getattr(user, "portal", "") == "miner":
+        return f"{settings.MINER_PORTAL_URL.rstrip('/')}{'/join' if path == 'join' else '/application'}"
+    return f"{sector_portal_url(sector).rstrip('/')}/onboarding"
 
 
 def sender_for(brand):

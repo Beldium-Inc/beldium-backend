@@ -24,7 +24,7 @@ from organisations.rights import build_me
 from organisations.models import OrganisationMembership
 from common.exceptions import ConflictError
 from compliance.logistics_documents import LOGISTICS_DOCUMENT_TITLES, LOGISTICS_EVIDENCE_DOMAINS
-from logistics import mineral, models as m, serializers as s, services
+from logistics import data_platform, mineral, models as m, serializers as s, services
 from logistics.permissions import company_ids, can_review, can_edit, can_see_driver_details, assert_editor, assert_reviewer, is_desk, EDIT_ROLES, SECTOR
 
 
@@ -201,6 +201,8 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
         payload.is_valid(raise_exception=True)
         if key == m.Domain.MINERAL:
             mineral.validate_declaration(application, payload.validated_data['data'])
+        if key == m.Domain.DATA:
+            data_platform.validate(payload.validated_data['data'])
         section.data = payload.validated_data['data']
         section.status, section.score = 'pending', 0
         section.reviewed_by, section.reviewed_at = None, None
@@ -283,10 +285,9 @@ class ApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixin
             raise ConflictError('The operator declared that it does not transport minerals; record this domain as not applicable.',
                                 code='mineral_declared_no')
         if data['status'] == 'passed' and data['applicable']:
-            documents = application.documents.filter(domain=key, is_current=True)
-            needs_evidence = key in LOGISTICS_EVIDENCE_DOMAINS and not documents.exists()
-            if not section.data or needs_evidence or documents.exclude(status='verified').exists() or documents.filter(expires_on__lt=timezone.localdate()).exists():
-                raise ConflictError('Verify current evidence and supply section data before sign-off.', code='domain_evidence_incomplete')
+            blockers = services.pass_blockers(application, section)
+            if blockers:
+                raise ConflictError('Resolve domain blockers before sign-off.', code='domain_evidence_incomplete', details={'pass_blockers': blockers})
         section.status, section.score, section.applicable = data['status'], data['score'], data['applicable']
         section.review_notes = data['notes']
         section.reviewed_by, section.reviewed_at = request.user, timezone.now()
@@ -1161,7 +1162,20 @@ class ActionItemViewSet(OperationsRecordViewSet):
 
 def audit_rows(company_id):
     # Do not expose internal notes or private evidence content through audit metadata.
-    return list(AccountAuditEvent.objects.filter(event_type__startswith='logistics.', metadata__company_id=str(company_id)).order_by('-created_at').values('id', 'event_type', 'created_at', 'actor_id')[:200])
+    rows = list(AccountAuditEvent.objects.filter(event_type__startswith='logistics.', metadata__company_id=str(company_id)).order_by('-created_at').values('id', 'event_type', 'created_at', 'actor_id', 'metadata')[:200])
+    labels = {
+        'application_created': 'Application created', 'application_submitted': 'Application submitted',
+        'section_updated': 'Section updated', 'domain_reviewed': 'Domain reviewed',
+        'review_started': 'Review started', 'reviewer_assigned': 'Reviewer assigned',
+        'document_uploaded': 'Document uploaded', 'document_reviewed': 'Document reviewed',
+        'application_approved': 'Application approved', 'application_rejected': 'Application rejected',
+        'domain_reopened': 'Domain reopened',
+    }
+    for row in rows:
+        event = row['event_type'].removeprefix('logistics.')
+        row['label'] = labels.get(event, event.replace('_', ' ').capitalize())
+        row['domain'] = row.pop('metadata').get('domain')
+    return rows
 
 
 class SummaryViewSet(AtomicViewSet):

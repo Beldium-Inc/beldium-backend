@@ -61,7 +61,7 @@ class InvitationEmailTests(APITestCase):
         org = Organisation.objects.create(name="Gold Co", organisation_type="mining_company")
         self.invite(org)
         message = mail.outbox[-1]
-        self.assertIn("Beldium Mining Compliance", message.subject)
+        self.assertIn("Beldium Mining", message.subject)
         self.assertIn("https://compliance.example/onboarding?invitation=", message.alternatives[0][0])
 
 
@@ -127,4 +127,4 @@ class OtherAccountEmailTests(TestCase):
         user = User.objects.create_user("m@example.com", "Password-2026!", portal="miner")
         mail.outbox.clear()
         send_welcome_email.run(str(user.id))
-        self.assertEqual(mail.outbox[-1].subject, "Welcome to Beldium Mining Compliance")
+        self.assertEqual(mail.outbox[-1].subject, "Welcome to Beldium Mining")
