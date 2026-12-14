@@ -51,6 +51,7 @@ class Sector(models.TextChoices):
     WAREHOUSING = "warehousing", "Warehousing"
     LOGISTICS = "logistics", "Logistics"
     MARKETPLACE = "marketplace", "Marketplace"
+    FINANCE = "finance", "Finance"
 
 
 class ComplianceApplication(TimeStampedModel):
