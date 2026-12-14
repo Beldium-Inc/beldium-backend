@@ -70,6 +70,9 @@ class InvoiceSerializer(serializers.ModelSerializer):
         """An invoice cannot be cut below what has already been paid, or change currency once paid against."""
         instance = self.instance
         if instance is not None:
+            for field in ("seller_organisation", "buyer_organisation"):
+                if field in attrs and attrs[field].pk != getattr(instance, field + "_id"):
+                    raise serializers.ValidationError({field: "An invoice's organisations cannot be changed."})
             if "amount" in attrs and attrs["amount"] < instance.amount_paid:
                 raise serializers.ValidationError(
                     {"amount": f"Amount cannot be below the {instance.amount_paid} already paid."}

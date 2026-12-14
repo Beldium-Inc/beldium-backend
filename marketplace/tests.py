@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import json
 from datetime import timedelta
 from tempfile import TemporaryDirectory
 
@@ -176,6 +179,7 @@ class MarketplaceTests(APITestCase):
         self.assertEqual(response.data["version"], 2)
         self.assertEqual(ProductDocument.objects.filter(product=product, document_type="assay_report", is_current=True).count(), 1)
 
+    @override_settings(MARKETPLACE_PAYMENT_WEBHOOK_SECRET="test-only-webhook-secret")
     def test_active_listing_can_be_ordered_and_payment_webhook_is_idempotent(self):
         product = self.complete_product(self.make_product(status=ListingStatus.ACTIVE))
         self.client.force_authenticate(self.buyer)
@@ -187,32 +191,60 @@ class MarketplaceTests(APITestCase):
                 "quantity": "2.00",
                 "delivery_address": "Lagos warehouse",
                 "payment_reference": "PAY-001",
+                "escrow_reference": "ESC-001",
+                "shipping_reference": "SHIP-001",
             },
             format="json",
         )
         self.assertEqual(response.status_code, 201)
         order = MarketplaceOrder.objects.get(id=response.data["id"])
+        self.assertNotEqual(order.payment_reference, "PAY-001")
+        self.assertNotEqual(order.escrow_reference, "ESC-001")
+        self.assertEqual(order.shipping_reference, "")
         webhook_payload = {
             "provider": "demo",
             "event_id": "evt_001",
             "event_type": "payment.success",
-            "payment_reference": "PAY-001",
+            "payment_reference": order.payment_reference,
             "status": "paid",
             "payload": {"amount": 1500000},
         }
+        webhook_url = reverse("marketplace-payment-receive")
+        unsigned = self.client.post(webhook_url, webhook_payload, format="json")
+        self.assertEqual(unsigned.status_code, 403)
+        tampered = self.client.post(
+            webhook_url, webhook_payload, format="json",
+            HTTP_X_BELDIUM_SIGNATURE="sha256=" + "0" * 64,
+        )
+        self.assertEqual(tampered.status_code, 403)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, PaymentStatus.PENDING)
+        body = json.dumps(webhook_payload)
+        signature = "sha256=" + hmac.new(
+            b"test-only-webhook-secret", body.encode(), hashlib.sha256
+        ).hexdigest()
+        self.client.force_authenticate(user=None)
         response = self.client.post(
-            reverse("marketplace-payment-receive"),
-            webhook_payload,
-            format="json",
+            webhook_url, body, content_type="application/json", HTTP_X_BELDIUM_SIGNATURE=signature,
         )
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data["processed"])
         order.refresh_from_db()
         self.assertEqual(order.payment_status, PaymentStatus.PAID)
         self.assertEqual(order.status, OrderStatus.PAID)
-        response = self.client.post(reverse("marketplace-payment-receive"), webhook_payload, format="json")
+        response = self.client.post(
+            webhook_url, body, content_type="application/json", HTTP_X_BELDIUM_SIGNATURE=signature,
+        )
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.data["processed"])
+
+    def test_webhook_refuses_events_when_secret_is_not_configured(self):
+        with override_settings(MARKETPLACE_PAYMENT_WEBHOOK_SECRET=""):
+            response = self.client.post(reverse("marketplace-payment-receive"), {
+                "provider": "demo", "event_id": "evt_unsafe", "event_type": "payment.success",
+                "payment_reference": "attacker", "status": "paid",
+            }, format="json")
+        self.assertEqual(response.status_code, 503)
 
     def test_seller_can_fulfill_paid_order(self):
         product = self.complete_product(self.make_product(status=ListingStatus.ACTIVE))
@@ -234,6 +266,7 @@ class MarketplaceTests(APITestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["status"], OrderStatus.SHIPPED)
+        self.assertNotEqual(response.data["shipping_reference"], "SHIP-001")
 
     def test_dispute_resolution_requires_reviewer(self):
         product = self.complete_product(self.make_product(status=ListingStatus.ACTIVE))
