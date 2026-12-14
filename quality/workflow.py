@@ -336,6 +336,7 @@ def fail(batch, actor, reason, request=None):
 
 def to_decimal(value):
     try:
-        return Decimal(str(value).strip())
+        number = Decimal(str(value).strip())
     except Exception:
         return None
+    return number if number.is_finite() else None
