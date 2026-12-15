@@ -5,6 +5,7 @@ from datetime import timedelta
 from tempfile import TemporaryDirectory
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError, transaction
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -207,6 +208,8 @@ class MarketplaceTests(APITestCase):
             "event_type": "payment.success",
             "payment_reference": order.payment_reference,
             "status": "paid",
+            "amount": "1500000.00",
+            "currency": "NGN",
             "payload": {"amount": 1500000},
         }
         webhook_url = reverse("marketplace-payment-receive")
@@ -245,6 +248,40 @@ class MarketplaceTests(APITestCase):
                 "payment_reference": "attacker", "status": "paid",
             }, format="json")
         self.assertEqual(response.status_code, 503)
+
+    @override_settings(MARKETPLACE_PAYMENT_WEBHOOK_SECRET="test-only-webhook-secret")
+    def test_webhook_rejects_amount_currency_and_refund_after_shipping(self):
+        product = self.complete_product(self.make_product(status=ListingStatus.ACTIVE))
+        order = MarketplaceOrder.objects.create(
+            buyer=self.buyer, seller=self.seller, product=product, quantity="2.00",
+            unit_price="750000.00", currency="NGN",
+        )
+        url = reverse("marketplace-payment-receive")
+
+        def send(event_id, status, amount="1500000.00", currency="NGN"):
+            body = json.dumps({"provider": "demo", "event_id": event_id, "event_type": "payment.event",
+                               "payment_reference": order.payment_reference, "status": status,
+                               "amount": amount, "currency": currency})
+            signature = "sha256=" + hmac.new(b"test-only-webhook-secret", body.encode(), hashlib.sha256).hexdigest()
+            return self.client.post(url, body, content_type="application/json", HTTP_X_BELDIUM_SIGNATURE=signature)
+
+        self.assertEqual(send("wrong_amount", "paid", amount="1.00").status_code, 409)
+        self.assertEqual(send("wrong_currency", "paid", currency="USD").status_code, 409)
+        self.assertEqual(send("paid", "paid").status_code, 200)
+        order.status = OrderStatus.SHIPPED
+        order.save(update_fields=["status"])
+        self.assertEqual(send("refund", "refunded").status_code, 409)
+        order.refresh_from_db()
+        self.assertEqual(order.status, OrderStatus.SHIPPED)
+        self.assertEqual(order.payment_status, PaymentStatus.PAID)
+
+    def test_payment_reference_must_be_unique(self):
+        product = self.make_product()
+        first = MarketplaceOrder.objects.create(buyer=self.buyer, seller=self.seller, product=product,
+                                                quantity="1.00", unit_price="1.00")
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            MarketplaceOrder.objects.create(buyer=self.buyer, seller=self.seller, product=product,
+                                            quantity="1.00", unit_price="1.00", payment_reference=first.payment_reference)
 
     def test_seller_can_fulfill_paid_order(self):
         product = self.complete_product(self.make_product(status=ListingStatus.ACTIVE))

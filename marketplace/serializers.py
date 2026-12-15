@@ -184,6 +184,8 @@ class PaymentWebhookSerializer(serializers.Serializer):
     event_id = serializers.CharField(max_length=120)
     event_type = serializers.CharField(max_length=80)
     payment_reference = serializers.CharField(max_length=120)
+    amount = serializers.DecimalField(max_digits=28, decimal_places=2, min_value=0)
+    currency = serializers.CharField(max_length=3, min_length=3)
     status = serializers.ChoiceField(choices=["paid", "failed", "refunded"])
     payload = serializers.DictField(required=False)
 

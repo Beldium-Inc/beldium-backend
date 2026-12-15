@@ -210,6 +210,7 @@ class MarketplaceOrder(TimeStampedModel):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["payment_reference"], condition=~models.Q(payment_reference=""), name="unique_marketplace_payment_reference")]
 
 
 class MarketplaceLicense(TimeStampedModel):
