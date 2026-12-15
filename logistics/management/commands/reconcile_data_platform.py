@@ -11,10 +11,14 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--apply", action="store_true")
+        parser.add_argument("--include-decided", action="store_true", help="Include approved, conditionally approved and rejected applications.")
 
     def handle(self, *args, **options):
         count = 0
-        for section in DomainReview.objects.filter(status="passed", applicable=True).select_related("application__company").iterator():
+        sections = DomainReview.objects.filter(status="passed", applicable=True)
+        if not options["include_decided"]:
+            sections = sections.exclude(application__status__in=["approved", "conditionally_approved", "rejected"])
+        for section in sections.select_related("application__company").iterator():
             blockers = pass_blockers(section.application, section)
             if not blockers:
                 continue

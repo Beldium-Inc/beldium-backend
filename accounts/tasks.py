@@ -239,7 +239,7 @@ def send_join_request_decided_email(email_address, first_name, organisation_name
     _send_template(
         recipient=email_address,
         subject=(
-            f"You now have access to {organisation_name} on Beldium"
+            f"You now have access to {organisation_name} on {brand}"
             if approved
             else f"Your request to join {organisation_name} was declined"
         ),

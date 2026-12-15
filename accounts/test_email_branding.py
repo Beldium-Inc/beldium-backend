@@ -10,6 +10,7 @@ from rest_framework.test import APITestCase
 from accounts.models import User
 from accounts.tasks import (
     send_email_verification, send_organisation_invitation_email, send_welcome_email,
+    send_join_request_received_email, send_join_request_submitted_email, send_join_request_decided_email,
 )
 from compliance.models import ComplianceApplication
 from organisations.models import Organisation, OrganisationInvitation, OrganisationMembership
@@ -104,6 +105,27 @@ class InvitationAcceptanceRulesTests(APITestCase):
 
 
 class OtherAccountEmailTests(TestCase):
+    @override_settings(LOGISTICS_PORTAL_URL="https://logistics.example.test")
+    def test_logistics_join_emails_use_operator_brand_and_links(self):
+        org = Organisation.objects.create(name="Haulage Ltd", organisation_type="logistics_company")
+        send_join_request_received_email("owner@example.com", org.name, "Bola", "bola@example.com", "Member", org.pk)
+        send_join_request_submitted_email("bola@example.com", "Bola", org.name, "Member", org.pk)
+        send_join_request_decided_email("bola@example.com", "Bola", org.name, True, "Member", "", org.pk)
+        self.assertEqual(len(mail.outbox), 3)
+        for message in mail.outbox:
+            self.assertIn("BELDIUM LOGISTICS", message.alternatives[0][0])
+            self.assertNotIn("BELDIUM COMPLIANCE", message.alternatives[0][0])
+            self.assertIn("Beldium Logistics", message.from_email)
+        self.assertIn("https://logistics.example.test/portal/team", mail.outbox[0].alternatives[0][0])
+        self.assertIn("https://logistics.example.test/portal", mail.outbox[1].alternatives[0][0])
+        self.assertIn("Sign in to Beldium Logistics", mail.outbox[2].body)
+        self.assertIn("https://logistics.example.test/auth", mail.outbox[2].alternatives[0][0])
+
+    @override_settings(LOGISTICS_PORTAL_URL="https://logistics.example.test")
+    def test_logistics_welcome_uses_registration_path(self):
+        user = User.objects.create_user("welcome@example.com", "Password-2026!", portal="logistics", registration_path="independent")
+        send_welcome_email.run(str(user.pk))
+        self.assertIn("https://logistics.example.test/independent/onboarding", mail.outbox[-1].alternatives[0][0])
     def test_welcome_and_verification_follow_the_account_sector(self):
         org = quality_partner()
         user = User.objects.create_user("q@example.com", "Password-2026!", first_name="Q")

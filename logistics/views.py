@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -1173,7 +1174,10 @@ def audit_rows(company_id):
     }
     for row in rows:
         event = row['event_type'].removeprefix('logistics.')
-        row['label'] = labels.get(event, event.replace('_', ' ').capitalize())
+        readable = event.replace('_', ' ')
+        readable = re.sub(r'^logistics(?=[a-z])', 'logistics ', readable, flags=re.IGNORECASE)
+        readable = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', readable)
+        row['label'] = labels.get(event, readable.capitalize())
         row['domain'] = row.pop('metadata').get('domain')
     return rows
 
