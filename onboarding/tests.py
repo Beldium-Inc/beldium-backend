@@ -63,6 +63,7 @@ class OptionsTests(OnboardingTestCase):
         dashboards = {row["key"]: row for row in response.data["dashboards"]}
         self.assertEqual(set(dashboards), {"applicant", "partner"})
         self.assertEqual([row["key"] for row in dashboards["applicant"]["options"]], ["register"])
+        self.assertEqual(dashboards["applicant"]["options"][0]["role"], "participant")
         self.assertEqual([row["key"] for row in dashboards["partner"]["options"]], ["register", "regulatory"])
 
     def test_finance_regulator_grants_are_read_only(self):

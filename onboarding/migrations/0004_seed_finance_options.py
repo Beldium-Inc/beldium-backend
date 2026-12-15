@@ -18,7 +18,7 @@ def seed(apps, schema_editor):
     )
     Option.objects.update_or_create(
         dashboard=operator, key="register",
-        defaults={"kind": "register", "label": "Register a financing institution", "description": "Create your institution's account and begin its application.", "role": "finance-institution", "org_path": "new", "order": 0, "enabled": True},
+        defaults={"kind": "register", "label": "Register a financing institution", "description": "Create your institution's account and begin its application.", "role": "participant", "org_path": "new", "order": 0, "enabled": True},
     )
     # Regulators request access through the existing approved, read-only flow.
     Option.objects.update_or_create(
