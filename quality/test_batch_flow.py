@@ -508,6 +508,20 @@ class DecisionTests(BatchBase):
         self.assertIn("uncertainty", response.data["message"])
         self.assertIn("As is missing", response.data["message"])
 
+    def test_assay_rejects_signaling_nan_uncertainty(self):
+        import json
+
+        self.to_s06()
+        results = [
+            {"analyte": "Sn", "value": "65", "uncertainty": "sNaN"},
+            {"analyte": "As", "value": "0.2", "uncertainty": "0.02"},
+        ]
+        response = self.post(self.lab, "assay-report", {
+            "file": pdf(), "seal_number": "GS-0001-000001", "results": json.dumps(results),
+        }, fmt="multipart")
+        self.assertEqual(response.data["error"]["code"], "assay_results_incomplete")
+        self.assertEqual(self.stage(), "S06")
+
     def test_borderline_goes_to_hold_then_a_new_decision(self):
         self.to_s07()
         response = self.ok(self.decide(sn="BORDERLINE"))
