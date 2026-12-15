@@ -21,7 +21,7 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ["id", "email", "first_name", "last_name", "phone_number", "country", "onboarding_role", "email_verified_at", "phone_verified_at", "is_staff", "mfa_enabled", "created_at"]
+        fields = ["id", "email", "first_name", "last_name", "phone_number", "country", "onboarding_role", "registration_path", "registration_sector", "email_verified_at", "phone_verified_at", "is_staff", "mfa_enabled", "created_at"]
         # is_staff is what gates the reviewer-only compliance actions, and this
         # endpoint accepts PATCH: leaving it writable would let any account
         # grant itself staff, so it stays read-only.
@@ -52,7 +52,7 @@ class RegistrationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ["id", "email", "password", "confirm_password", "first_name", "last_name", "phone_number", "country", "onboarding_role", "agreed_terms"]
+        fields = ["id", "email", "password", "confirm_password", "first_name", "last_name", "phone_number", "country", "onboarding_role", "registration_path", "registration_sector", "agreed_terms"]
         read_only_fields = ["id"]
 
     def create(self, validated_data):

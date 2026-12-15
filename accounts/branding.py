@@ -17,6 +17,7 @@ BRANDS = {
     "warehousing": "Beldium Warehousing Compliance",
     "logistics": "Beldium Logistics Compliance",
     "marketplace": "Beldium Marketplace Compliance",
+    "finance": "Beldium Finance Compliance",
 }
 OPERATOR_BRANDS = {
     "mining": "Beldium Mining", "processing": "Beldium Processing", "export": "Beldium Export",
@@ -77,6 +78,8 @@ def sector_portal_url(sector):
     """Where an invited person should open the link: the sector's own site when it has one."""
     if sector == "quality" and getattr(settings, "QUALITY_PORTAL_URL", ""):
         return settings.QUALITY_PORTAL_URL
+    if sector == "finance" and getattr(settings, "FINANCE_PORTAL_URL", ""):
+        return settings.FINANCE_PORTAL_URL
     return settings.FRONTEND_URL
 
 

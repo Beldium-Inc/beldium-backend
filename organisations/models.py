@@ -40,6 +40,7 @@ class OrganisationType(models.TextChoices):
     WAREHOUSE_OPERATOR = "warehouse_operator", "Warehouse operator"
     EXPORTER = "exporter", "Exporter"
     MARKET_PARTICIPANT = "market_participant", "Market participant"
+    FINANCING_INSTITUTION = "financing_institution", "Financing institution"
 
 
 class ParticipantSubtype(models.TextChoices):
@@ -59,6 +60,7 @@ SECTOR_CHOICES = [
     ("warehousing", "Warehousing"),
     ("logistics", "Logistics"),
     ("marketplace", "Marketplace"),
+    ("finance", "Finance"),
 ]
 SECTOR_SLUGS = [slug for slug, _ in SECTOR_CHOICES]
 
@@ -70,6 +72,7 @@ SECTOR_FOR_TYPE = {
     OrganisationType.WAREHOUSE_OPERATOR: "warehousing",
     OrganisationType.EXPORTER: "export",
     OrganisationType.MARKET_PARTICIPANT: "marketplace",
+    OrganisationType.FINANCING_INSTITUTION: "finance",
 }
 
 
