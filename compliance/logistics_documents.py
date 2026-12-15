@@ -20,6 +20,7 @@ LOGISTICS_DOCUMENTS = (
     ("logistics_hse_declaration", "Journey management and HSE declaration", True, ""),
     ("logistics_hazardous_cargo_procedure", "Hazardous cargo handling procedure", False, "If you carry hazardous cargo"),
     ("logistics_corridor_risk_declaration", "Interstate corridor risk declaration", False, "If you operate in more than one state"),
+    ("logistics_data_protection_evidence", "Data protection evidence", False, "If required by policy"),
 )
 LOGISTICS_DOCUMENT_TITLES = {key: title for key, title, _, _ in LOGISTICS_DOCUMENTS}
 LOGISTICS_REQUIRED_DOCUMENT_TYPES = {key for key, _, required, _ in LOGISTICS_DOCUMENTS if required}
@@ -42,6 +43,7 @@ LOGISTICS_DOCUMENT_DOMAINS = {
     "logistics_hse_declaration": "hs",
     "logistics_hazardous_cargo_procedure": "hs",
     "logistics_corridor_risk_declaration": "operational",
+    "logistics_data_protection_evidence": "data",
 }
 LOGISTICS_EVIDENCE_DOMAINS = {LOGISTICS_DOCUMENT_DOMAINS[key] for key in LOGISTICS_REQUIRED_DOCUMENT_TYPES}
 

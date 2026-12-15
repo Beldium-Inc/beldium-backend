@@ -159,6 +159,7 @@ class OrganisationViewSet(viewsets.ModelViewSet):
             invitation.get_role_display(),
             invitation.token,
             organisation_sector(organisation),
+            organisation.id,
         ))
         record_event(request, "membership.invited", organisation=organisation, email=invitation.email, role=invitation.role)
         return Response(OrganisationInvitationSerializer(invitation).data, status=status.HTTP_201_CREATED)
@@ -455,11 +456,11 @@ class JoinRequestViewSet(viewsets.ModelViewSet):
             for address in admin_emails:
                 enqueue_account_email(
                     "send_join_request_received_email",
-                    address, organisation.name, display_name(user), user.email, role,
+                    address, organisation.name, display_name(user), user.email, role, organisation.id,
                 )
             enqueue_account_email(
                 "send_join_request_submitted_email",
-                user.email, user.first_name, organisation.name, role,
+                user.email, user.first_name, organisation.name, role, organisation.id,
             )
 
         transaction.on_commit(notify)
@@ -574,6 +575,7 @@ class JoinRequestViewSet(viewsets.ModelViewSet):
             approved,
             granted_role,
             join_request.decision_notes,
+            join_request.organisation_id,
         ))
         return Response(JoinRequestSerializer(join_request).data)
 
