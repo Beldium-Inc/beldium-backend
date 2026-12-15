@@ -22,6 +22,6 @@ class IsEcosystemParticipant(BasePermission):
 
 def visible_organisation_filter(user):
     """Returns None if the caller should see everything, else a set of org ids to filter by."""
-    if is_operator(user) or is_regulator(user):
+    if is_operator(user, "marketplace") or is_regulator(user, "marketplace"):
         return None
     return party_organisation_ids(user)
