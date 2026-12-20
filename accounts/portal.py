@@ -23,6 +23,9 @@ def portal_for_origin(origin: str) -> str:
     whether that should block the request or fall back to some default.
     """
     origin = (origin or "").rstrip("/")
+    sector = sector_site_for_origin(origin)
+    if sector:
+        return getattr(User.Portal, sector.upper())
     if origin in settings.COMPLIANCE_PORTAL_ORIGINS:
         return User.Portal.COMPLIANCE
     if origin in settings.MINER_PORTAL_ORIGINS:

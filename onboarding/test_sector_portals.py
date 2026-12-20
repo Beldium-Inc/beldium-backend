@@ -29,7 +29,7 @@ class SectorPortalTests(APITestCase):
     def test_new_origins_register_and_sign_in(self):
         for sector, (origin, _, _, _) in SITES.items():
             with self.subTest(sector=sector):
-                self.assertEqual(portal_for_origin(origin), "compliance")
+                self.assertEqual(portal_for_origin(origin), sector)
                 self.assertIn(origin, settings.CORS_ALLOWED_ORIGINS)
                 self.assertIn(origin, settings.CSRF_TRUSTED_ORIGINS)
                 with (settings.BASE_DIR / "deploy/s3/cors-production.json").open() as cors_file:
@@ -42,10 +42,14 @@ class SectorPortalTests(APITestCase):
                 }, HTTP_ORIGIN=origin)
                 self.assertEqual(response.status_code, 201, response.data)
                 user = User.objects.get(email=email)
+                self.assertEqual(user.portal, sector)
                 user.email_verified_at = timezone.now()
                 user.save(update_fields=["email_verified_at"])
                 response = self.client.post(reverse("token"), {"email": email, "password": "SafePassword-2026!"}, HTTP_ORIGIN=origin)
                 self.assertEqual(response.status_code, 200, response.data)
+                wrong_origin = SITES["processing" if sector == "export" else "export"][0]
+                response = self.client.post(reverse("token"), {"email": email, "password": "SafePassword-2026!"}, HTTP_ORIGIN=wrong_origin)
+                self.assertEqual(response.status_code, 403, response.data)
 
     def test_operator_site_options_and_compliance_side_are_separate(self):
         for sector, (origin, _, _, _) in SITES.items():
