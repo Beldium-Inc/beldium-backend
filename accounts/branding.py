@@ -18,6 +18,11 @@ BRANDS = {
     "logistics": "Beldium Logistics Compliance",
     "marketplace": "Beldium Marketplace Compliance",
 }
+OPERATOR_BRANDS = {
+    "export": "Beldium Export",
+    "processing": "Beldium Processing",
+    "warehousing": "Beldium Warehousing",
+}
 # Used when no sector is known yet, for example a verification code sent
 # before the person has chosen or joined anything. Never guesses a sector.
 NEUTRAL_BRAND = "Beldium"
@@ -46,6 +51,30 @@ def sector_for_user(user):
 
 def brand_for_user(user):
     return brand_for_sector(sector_for_user(user))
+
+
+def brand_for_organisation(organisation, sector):
+    from organisations.models import OrganisationType
+
+    if organisation and organisation.organisation_type in {
+        OrganisationType.EXPORTER, OrganisationType.PROCESSING_COMPANY,
+        OrganisationType.WAREHOUSE_OPERATOR,
+    }:
+        return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
+    return brand_for_sector(sector)
+
+
+def portal_url_for_organisation(organisation, sector):
+    from organisations.models import OrganisationType
+
+    operator_urls = {
+        OrganisationType.EXPORTER: settings.EXPORT_PORTAL_URL,
+        OrganisationType.PROCESSING_COMPANY: settings.PROCESSING_PORTAL_URL,
+        OrganisationType.WAREHOUSE_OPERATOR: settings.WAREHOUSING_PORTAL_URL,
+    }
+    if organisation and organisation.organisation_type in operator_urls:
+        return operator_urls[organisation.organisation_type]
+    return sector_portal_url(sector)
 
 
 def sector_portal_url(sector):

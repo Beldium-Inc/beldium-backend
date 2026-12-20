@@ -6,7 +6,11 @@
         "https://miners.beldium.com",
         "https://logistics.beldium.com",
         "https://qac.beldium.com",
-        "https://qualitycontrol.beldium.com"
+        "https://qualitycontrol.beldium.com",
+        "https://export.beldium.com",
+        "https://processing.beldium.com",
+        "https://warehousing.beldium.com",
+        "https://warehouse.beldium.com"
       ],
       "AllowedMethods": [
         "POST"

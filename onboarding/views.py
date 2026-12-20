@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -13,6 +14,7 @@ from rest_framework.views import APIView
 
 from common.exceptions import ConflictError
 from common.files import serve_stored_file
+from accounts.portal import sector_site_for_origin
 from onboarding import services
 from onboarding.models import (
     OnboardingDashboard,
@@ -55,13 +57,30 @@ class OnboardingOptionsView(APIView):
         sector = request.query_params.get("sector", "")
         if sector not in SECTOR_SLUGS:
             raise ValidationError({"sector": [f"Choose one of: {', '.join(SECTOR_SLUGS)}."]})
-        dashboards = OnboardingDashboard.objects.filter(sector=sector, enabled=True).prefetch_related("options")
+        origin = request.META.get("HTTP_ORIGIN", "").rstrip("/")
+        sector_site = sector_site_for_origin(origin)
+        dashboards = OnboardingDashboard.objects.filter(sector=sector).prefetch_related("options")
+        if sector_site:
+            dashboards = dashboards.filter(key="applicant" if sector_site == sector else "__none__")
+        elif origin in {settings.FRONTEND_URL.rstrip("/"), "https://compliance.beldium.com"}:
+            dashboards = dashboards.filter(key="partner", enabled=True)
+        else:
+            dashboards = dashboards.filter(enabled=True)
         only = request.query_params.get("dashboard")
         if only:
             dashboards = dashboards.filter(key=only)
         payload = []
         for dashboard in dashboards:
-            options = [option for option in dashboard.options.all() if option.enabled]
+            options = [option for option in dashboard.options.all() if option.enabled and (not sector_site or option.key in {"register", "join"})]
+            if sector_site == "export":
+                for option in options:
+                    option.label = "Register an exporting organisation" if option.key == "register" else "Join your organisation's export team"
+            elif sector_site == "processing":
+                for option in options:
+                    option.label = "Register a processing company" if option.key == "register" else "Join your company's processing team"
+            elif sector_site == "warehousing":
+                for option in options:
+                    option.label = "Register a warehouse operator" if option.key == "register" else "Join your company's warehouse team"
             payload.append({
                 "key": dashboard.key,
                 "label": dashboard.label,
@@ -82,7 +101,10 @@ class OnboardingMeView(APIView):
         sector = request.query_params.get("sector", "")
         if sector not in SECTOR_SLUGS:
             raise ValidationError({"sector": [f"Choose one of: {', '.join(SECTOR_SLUGS)}."]})
-        return Response(rights.build_me(request.user, sector))
+        payload = rights.build_me(request.user, sector)
+        if payload["dashboard"] == "applicant":
+            payload["dashboard"] = {"export": "exporter", "processing": "processor", "warehousing": "operator"}.get(sector, "applicant")
+        return Response(payload)
 
 
 class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):

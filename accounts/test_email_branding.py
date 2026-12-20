@@ -64,6 +64,20 @@ class InvitationEmailTests(APITestCase):
         self.assertIn("Beldium Mining Compliance", message.subject)
         self.assertIn("https://compliance.example/onboarding?invitation=", message.alternatives[0][0])
 
+    @override_settings(EXPORT_PORTAL_URL="https://export.example", PROCESSING_PORTAL_URL="https://processing.example",
+                       WAREHOUSING_PORTAL_URL="https://warehousing.example")
+    def test_operator_invitations_open_their_own_sector_sites(self):
+        for organisation_type, sector, host in [
+            ("exporter", "export", "https://export.example"),
+            ("processing_company", "processing", "https://processing.example"),
+            ("warehouse_operator", "warehousing", "https://warehousing.example"),
+        ]:
+            org = Organisation.objects.create(name=f"{sector.title()} Ltd", organisation_type=organisation_type)
+            self.invite(org, email=f"{sector}@example.com")
+            message = mail.outbox[-1]
+            self.assertIn(f"{host}/onboarding?invitation=", message.alternatives[0][0])
+            self.assertNotIn("Compliance", message.subject)
+
 
 class InvitationAcceptanceRulesTests(APITestCase):
     """The server, not the email, decides who gets in."""

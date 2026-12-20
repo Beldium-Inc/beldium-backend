@@ -145,7 +145,7 @@ class Processor(TimeStampedModel):
     name = models.CharField(max_length=255)
     rc_number = models.CharField(max_length=100, blank=True, db_index=True)
     tin = models.CharField(max_length=100, blank=True)
-    processing_type = models.CharField(max_length=30, choices=ProcessingType.choices, db_index=True)
+    processing_type = models.CharField(max_length=30, choices=ProcessingType.choices, db_index=True, blank=True, default="")
     country = models.CharField(max_length=100, default="Nigeria")
     state = models.CharField(max_length=100, blank=True, db_index=True)
     lga = models.CharField(max_length=100, blank=True)

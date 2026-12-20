@@ -8,7 +8,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 
-from accounts.branding import brand_for_sector, brand_for_user, sector_portal_url, sender_for
+from accounts.branding import brand_for_organisation, brand_for_sector, brand_for_user, portal_url_for_organisation, sector_portal_url, sender_for
 from accounts.models import User
 
 logger = logging.getLogger(__name__)
@@ -133,9 +133,12 @@ def send_welcome_email(user_id):
 @shared_task(
     name="accounts.send_organisation_invitation_email",
 )
-def send_organisation_invitation_email(email_address, organisation_name, inviter_name, role, token, sector=""):
+def send_organisation_invitation_email(email_address, organisation_name, inviter_name, role, token, sector="", organisation_id=None):
     """``sector`` is the organisation's own, resolved from its stored records by the caller."""
-    brand = brand_for_sector(sector)
+    from organisations.models import Organisation
+
+    organisation = Organisation.objects.filter(pk=organisation_id).first() if organisation_id else None
+    brand = brand_for_organisation(organisation, sector)
     _send_template(
         recipient=email_address,
         subject=f"Join {organisation_name} on {brand}",
@@ -145,7 +148,7 @@ def send_organisation_invitation_email(email_address, organisation_name, inviter
             "inviter_name": inviter_name,
             "role": role,
             "brand": brand,
-            "accept_url": f"{sector_portal_url(sector).rstrip('/')}/onboarding?invitation={token}",
+            "accept_url": f"{portal_url_for_organisation(organisation, sector).rstrip('/')}/onboarding?invitation={token}",
         },
     )
 
@@ -172,21 +175,32 @@ def _frontend_link(path):
     return f"{settings.FRONTEND_URL.rstrip('/')}{path}"
 
 
+def _organisation_email_context(organisation_id):
+    from organisations.models import Organisation
+    from organisations.rights import organisation_sector
+
+    organisation = Organisation.objects.filter(pk=organisation_id).first() if organisation_id else None
+    sector = organisation_sector(organisation) if organisation else ""
+    return brand_for_organisation(organisation, sector), portal_url_for_organisation(organisation, sector).rstrip("/")
+
+
 @shared_task(
     name="accounts.send_join_request_received_email",
 )
-def send_join_request_received_email(email_address, organisation_name, requester_name, requester_email, role):
+def send_join_request_received_email(email_address, organisation_name, requester_name, requester_email, role, organisation_id=None):
     """Tells an owner or administrator that someone asked to join."""
+    brand, base_url = _organisation_email_context(organisation_id)
     _send_template(
         recipient=email_address,
-        subject=f"{requester_name} asked to join {organisation_name} on Beldium",
+        subject=f"{requester_name} asked to join {organisation_name} on {brand}",
         template="accounts/join_request_received.html",
         context={
             "organisation_name": organisation_name,
             "requester_name": requester_name,
             "requester_email": requester_email,
             "role": role,
-            "review_url": _frontend_link("/onboarding/admin"),
+            "brand": brand,
+            "review_url": base_url + "/onboarding/admin",
         },
     )
 
@@ -194,8 +208,9 @@ def send_join_request_received_email(email_address, organisation_name, requester
 @shared_task(
     name="accounts.send_join_request_submitted_email",
 )
-def send_join_request_submitted_email(email_address, first_name, organisation_name, role):
+def send_join_request_submitted_email(email_address, first_name, organisation_name, role, organisation_id=None):
     """Confirms to the requester that their request reached the organisation."""
+    brand, base_url = _organisation_email_context(organisation_id)
     _send_template(
         recipient=email_address,
         subject=f"Your request to join {organisation_name} was sent",
@@ -204,7 +219,8 @@ def send_join_request_submitted_email(email_address, first_name, organisation_na
             "first_name": first_name,
             "organisation_name": organisation_name,
             "role": role,
-            "status_url": _frontend_link("/onboarding/join"),
+            "brand": brand,
+            "status_url": base_url + "/onboarding/join",
         },
     )
 
@@ -212,12 +228,13 @@ def send_join_request_submitted_email(email_address, first_name, organisation_na
 @shared_task(
     name="accounts.send_join_request_decided_email",
 )
-def send_join_request_decided_email(email_address, first_name, organisation_name, approved, role, notes):
+def send_join_request_decided_email(email_address, first_name, organisation_name, approved, role, notes, organisation_id=None):
     """Tells the requester whether an administrator accepted or declined them."""
+    brand, base_url = _organisation_email_context(organisation_id)
     _send_template(
         recipient=email_address,
         subject=(
-            f"You now have access to {organisation_name} on Beldium"
+            f"You now have access to {organisation_name} on {brand}"
             if approved
             else f"Your request to join {organisation_name} was declined"
         ),
@@ -228,7 +245,8 @@ def send_join_request_decided_email(email_address, first_name, organisation_name
             "approved": approved,
             "role": role,
             "notes": notes,
-            "signin_url": _frontend_link("/signin"),
+            "brand": brand,
+            "signin_url": base_url + "/signin",
         },
     )
 

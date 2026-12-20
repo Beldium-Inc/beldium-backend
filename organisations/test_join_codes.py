@@ -228,6 +228,7 @@ class JoinCodeTests(APITestCase):
         enqueue.assert_called_once_with(
             "send_join_request_decided_email",
             "applicant@example.com", "Bola", "Jos Assay Partners", True, "Reviewer", "Welcome aboard.",
+            self.organisation.id,
         )
 
     @patch("organisations.views.enqueue_account_email")

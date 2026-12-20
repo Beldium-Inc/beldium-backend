@@ -555,7 +555,9 @@ class SummaryViewSet(AtomicViewSet):
     @action(detail=False, methods=["get"])
     def me(self, request):
         exporters = m.Exporter.objects.filter(pk__in=exporter_ids(request.user)).select_related("organisation")
-        return Response({**build_me(request.user, "export"), "is_staff": request.user.is_staff, "exporters": [
+        identity = build_me(request.user, "export")
+        identity["audience"] = {"applicant": "exporter", "partner": "operator", "operator": "operator", "regulator": "regulator"}.get(identity["dashboard"])
+        return Response({**identity, "is_staff": request.user.is_staff, "exporters": [
             {"id": exporter.pk, "name": exporter.organisation.name, "can_edit": can_edit(request.user, exporter), "can_review": can_review(request.user, exporter), "can_read": True}
             for exporter in exporters
         ]})
