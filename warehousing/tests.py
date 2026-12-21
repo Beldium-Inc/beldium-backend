@@ -240,6 +240,17 @@ class WarehousingAudienceTests(WarehousingTestCase):
 
 @override_settings(MEDIA_ROOT=TemporaryDirectory().name)
 class WarehousingWorkflowTests(WarehousingTestCase):
+    def test_facility_type_and_storage_condition_are_separate(self):
+        self.client.force_authenticate(self.owner)
+        response = self.client.post(reverse("warehousing-facility-list"), {
+            "warehouse": str(self.warehouse.pk), "name": "Bonded Store",
+            "facility_type": "bonded_warehouse", "storage_condition": "cold_chain",
+            "address": "2 Depot Road", "state": "Lagos", "capacity": "800.00",
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["facility_type"], "bonded_warehouse")
+        self.assertEqual(response.data["storage_condition"], "cold_chain")
+
     def test_application_creation_lays_down_warehouse_domains(self):
         self.client.force_authenticate(self.owner)
         response = self.client.post(reverse("warehousing-application-list"), {"warehouse": str(self.warehouse.id)}, format="json")
