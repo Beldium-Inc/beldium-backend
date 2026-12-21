@@ -183,7 +183,68 @@ def create_operator_desk_record(application):
                 application=review, key=key,
                 fields=[{"label": f"Operator application step {number}", "value": steps.get(str(number), {})} for number in numbers],
             )
+    copied = {}
+    for document in application.documents.order_by("title", "version"):
+        if application.sector == "export":
+            copy = models.ExportDocument.objects.create(
+                application=review, domain=models.Domain.EXPORTER,
+                document_type=document.title, title=document.title,
+                file=document.file.name, original_name=document.original_name,
+                version=document.version, is_current=document.is_current,
+                uploaded_by=document.uploaded_by or application.submitted_by,
+            )
+        elif application.sector == "warehousing":
+            copy = models.WarehousingDocument.objects.create(
+                application=review, domain=models.Domain.OPERATOR,
+                document_type=document.title, title=document.title,
+                file=document.file.name, original_name=document.original_name,
+                version=document.version, is_current=document.is_current,
+                uploaded_by=document.uploaded_by or application.submitted_by,
+            )
+        else:
+            copy = models.ProcessingDocument.objects.create(
+                application=review, processor=profile, section=models.SectionKey.CORPORATE,
+                name=document.title, file=document.file.name,
+                version=document.version, is_current=document.is_current,
+                previous_version=copied.get(document.previous_version_id),
+                uploaded_by=document.uploaded_by or application.submitted_by,
+            )
+        copied[document.pk] = copy
     return review
+
+
+def operator_desk_state(application):
+    """Expose the desk's live lifecycle without rewriting submitted evidence."""
+    if application.flow_version != 2 or application.status == ParticipantApplication.Status.DRAFT:
+        return application.status, None
+    if application.sector == "export":
+        from export.models import ExportApplication
+
+        review = ExportApplication.objects.filter(exporter__organisation=application.organisation).first()
+        state = review.status if review else ""
+    elif application.sector == "warehousing":
+        from warehousing.models import WarehousingApplication
+
+        review = WarehousingApplication.objects.filter(warehouse__organisation=application.organisation).first()
+        state = review.status if review else ""
+    elif application.sector == "processing":
+        from processing.models import ProcessingApplication
+
+        review = ProcessingApplication.objects.filter(organisation=application.organisation).order_by("-created_at").first()
+        state = review.stage if review else ""
+    else:
+        return application.status, None
+    status_map = {
+        "under_review": ParticipantApplication.Status.UNDER_REVIEW,
+        "in_review": ParticipantApplication.Status.UNDER_REVIEW,
+        "awaiting_information": ParticipantApplication.Status.INFORMATION_REQUESTED,
+        "awaiting_info": ParticipantApplication.Status.INFORMATION_REQUESTED,
+        "approved": ParticipantApplication.Status.DECISION_RECORDED,
+        "conditionally_approved": ParticipantApplication.Status.DECISION_RECORDED,
+        "rejected": ParticipantApplication.Status.DECISION_RECORDED,
+        "decided": ParticipantApplication.Status.DECISION_RECORDED,
+    }
+    return status_map.get(state, application.status), review.pk if review else None
 
 
 # The answers in the company section that the organisation's own profile

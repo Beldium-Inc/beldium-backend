@@ -86,4 +86,24 @@ def missing_fields(application):
             entries = data.get(field)
             if not isinstance(entries, list) or not entries or any(not isinstance(entry, dict) for entry in entries):
                 missing.append(f"steps.{number}.{field}")
+    step_seven = application.steps.get("7", {})
+    readiness = step_seven.get("readiness", []) if isinstance(step_seven, dict) else []
+    if isinstance(readiness, list):
+        categories = [entry.get("category") for entry in readiness if isinstance(entry, dict) and isinstance(entry.get("category"), str)]
+        if len(categories) != len(set(categories)):
+            missing.append("steps.7.readiness.duplicate_category")
+        uploaded = set(application.documents.filter(is_current=True).values_list("title", flat=True))
+        for index, entry in enumerate(readiness):
+            if not isinstance(entry, dict) or not isinstance(entry.get("category"), str) or not _filled(entry.get("category")):
+                missing.append(f"steps.7.readiness.{index}.category")
+                continue
+            if entry.get("ready") is True and entry["category"] not in uploaded:
+                missing.append(f"steps.7.readiness.{index}.file")
+            if application.sector == "warehousing":
+                if not _filled(entry.get("reference")):
+                    missing.append(f"steps.7.readiness.{index}.reference")
+                if entry.get("status") in {"pending", "to_be_confirmed", None}:
+                    missing.append(f"steps.7.readiness.{index}.status")
+                if entry.get("status") == "not_applicable" and not _filled(entry.get("basis")):
+                    missing.append(f"steps.7.readiness.{index}.basis")
     return list(dict.fromkeys(missing))

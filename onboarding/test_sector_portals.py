@@ -1,8 +1,10 @@
 """The three operator sites use the shared account API and sector registers."""
 import json
+from tempfile import TemporaryDirectory
 
 from django.conf import settings
 from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -10,7 +12,7 @@ from rest_framework.test import APITestCase
 
 from accounts.models import User
 from accounts.portal import portal_for_origin
-from onboarding.models import ParticipantApplication
+from onboarding.models import ParticipantApplication, ParticipantDocument
 from onboarding.operator_flow import COMMON, SECTOR_FIELDS, SECOND_EXPORT_DECLARATION
 from organisations.models import Organisation, OrganisationMembership, OrganisationType
 
@@ -120,13 +122,45 @@ class SectorPortalTests(APITestCase):
         self.assertEqual(response.status_code, 403, response.data)
         self.assertFalse(ParticipantApplication.objects.exists())
 
+    def test_operator_evidence_upload_keeps_previous_versions(self):
+        owner = User.objects.create_user("evidence@example.test", "SafePassword-2026!", portal="export")
+        outsider = User.objects.create_user("other-evidence@example.test", "SafePassword-2026!", portal="export")
+        self.client.force_authenticate(owner)
+        created = self.client.post(reverse("participant-application-list"), {
+            "sector": "export", "name": "Evidence Exporter Ltd",
+        }, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        app_id = created.data["id"]
+        self.client.patch(reverse("participant-application-step", args=[app_id, 7]), {
+            "readiness": [{"category": "corporate_registration", "ready": True}],
+        }, format="json")
+        detail_url = reverse("participant-application-detail", args=[app_id])
+        self.assertIn("steps.7.readiness.0.file", self.client.get(detail_url).data["missing"])
+        url = reverse("participant-application-documents", args=[app_id])
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            for version in (1, 2):
+                upload = SimpleUploadedFile(f"evidence-{version}.pdf", b"%PDF-1.4 test", content_type="application/pdf")
+                response = self.client.post(url, {"title": "corporate_registration", "file": upload}, format="multipart")
+                self.assertEqual(response.status_code, 201, response.data)
+            documents = list(ParticipantDocument.objects.filter(application_id=app_id).order_by("version"))
+            self.assertEqual([(doc.version, doc.is_current) for doc in documents], [(1, False), (2, True)])
+            self.assertEqual(documents[1].previous_version_id, documents[0].pk)
+            self.assertNotIn("steps.7.readiness.0.file", self.client.get(detail_url).data["missing"])
+            old_url = reverse("participant-application-download-document", args=[app_id, documents[0].pk])
+            self.assertEqual(self.client.get(old_url).status_code, 200)
+            self.client.force_authenticate(outsider)
+            self.assertEqual(self.client.get(old_url).status_code, 404)
+
     def test_operator_submit_requires_all_steps_and_creates_desk_record(self):
         from export.models import ExportApplication
-        from processing.models import ProcessingApplication
-        from warehousing.models import WarehousingApplication
+        from export.models import ExportDocument
+        from processing.models import ProcessingApplication, ProcessingDocument
+        from warehousing.models import WarehousingApplication, WarehousingDocument
 
         desk_models = {"export": ExportApplication, "processing": ProcessingApplication,
                        "warehousing": WarehousingApplication}
+        evidence_models = {"export": ExportDocument, "processing": ProcessingDocument,
+                           "warehousing": WarehousingDocument}
         for sector in SITES:
             with self.subTest(sector=sector):
                 owner = User.objects.create_user(f"submit-{sector}@example.test", "SafePassword-2026!", portal=sector)
@@ -141,20 +175,41 @@ class SectorPortalTests(APITestCase):
                 for number in range(1, 9):
                     fields = COMMON.get(number, ()) + SECTOR_FIELDS[sector].get(number, ())
                     data = {field: True if field in {"authorised", "accurate", "authority", "notApproval"}
-                            else [{"name": "example"}] if field in {"facilities", "equipment", "readiness"}
+                            else [{"category": "corporate_registration", "ready": True}] if field == "readiness"
+                            else [{"name": "example"}] if field in {"facilities", "equipment"}
                             else ["example"] if field == "mineralProducts"
                             else "example" for field in fields}
                     if number == 8 and sector == "export":
                         data["secondDeclarationConfirmed"] = True
+                    if number == 7 and sector == "warehousing":
+                        data["readiness"][0].update({"reference": "REF-001", "status": "ready"})
                     saved = self.client.patch(reverse("participant-application-step", args=[app_id, number]), data, format="json")
                     self.assertEqual(saved.status_code, 200, saved.data)
                 if sector == "export":
                     declaration = self.client.get(reverse("participant-application-step", args=[app_id, 8]))
                     self.assertEqual(declaration.data["second_declaration_text"], SECOND_EXPORT_DECLARATION)
-                submitted = self.client.post(submit_url)
+                with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+                    for version in (1, 2):
+                        upload = SimpleUploadedFile(f"corporate-{version}.pdf", b"%PDF-1.4 test", content_type="application/pdf")
+                        evidence = self.client.post(reverse("participant-application-documents", args=[app_id]), {
+                            "title": "corporate_registration", "file": upload,
+                        }, format="multipart")
+                        self.assertEqual(evidence.status_code, 201, evidence.data)
+                    submitted = self.client.post(submit_url)
                 self.assertEqual(submitted.status_code, 200, submitted.data)
                 self.assertTrue(submitted.data["reference"])
                 self.assertEqual(submitted.data["status"], "submitted")
                 self.assertEqual(desk_models[sector].objects.count(), 1)
+                self.assertEqual(list(evidence_models[sector].objects.order_by("version").values_list("version", "is_current")),
+                                 [(1, False), (2, True)])
+                if sector == "processing":
+                    desk_versions = list(ProcessingDocument.objects.order_by("version"))
+                    self.assertEqual(desk_versions[1].previous_version_id, desk_versions[0].pk)
+                detail_url = reverse("participant-application-detail", args=[app_id])
+                self.assertEqual(self.client.get(detail_url).data["desk_application_id"],
+                                 str(desk_models[sector].objects.get().pk))
+                field = "stage" if sector == "processing" else "status"
+                desk_models[sector].objects.update(**{field: "in_review" if sector == "processing" else "under_review"})
+                self.assertEqual(self.client.get(detail_url).data["status"], "under_review")
                 self.assertEqual(self.client.patch(reverse("participant-application-step", args=[app_id, 1]),
                                                    {"registeredName": "changed"}, format="json").status_code, 409)

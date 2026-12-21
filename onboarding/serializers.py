@@ -13,6 +13,7 @@ from onboarding.models import (
 )
 from onboarding.participants import REQUIREMENTS, TYPE_FOR_SECTOR, missing_items
 from onboarding.operator_flow import missing_fields
+from onboarding.services import operator_desk_state
 from organisations.models import ADMIN_ROLES, SECTOR_SLUGS, ParticipantSubtype
 
 
@@ -62,10 +63,12 @@ class ParticipantDocumentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ParticipantDocument
-        fields = ["id", "title", "file_name", "created_at", "updated_at"]
+        fields = ["id", "title", "file_name", "version", "is_current", "previous_version", "created_at", "updated_at"]
 
 
 class ParticipantApplicationSerializer(serializers.ModelSerializer):
+    status = serializers.SerializerMethodField()
+    desk_application_id = serializers.SerializerMethodField()
     organisation = serializers.SerializerMethodField()
     documents = ParticipantDocumentSerializer(many=True, read_only=True)
     my_role = serializers.SerializerMethodField()
@@ -76,7 +79,7 @@ class ParticipantApplicationSerializer(serializers.ModelSerializer):
         model = ParticipantApplication
         fields = [
             "id", "sector", "status", "participant_subtype", "organisation",
-            "flow_version", "steps", "last_step", "reference",
+            "flow_version", "steps", "last_step", "reference", "desk_application_id",
             "company", "operations", "sites", "representative", "declarations",
             "documents", "my_role", "can_submit", "missing",
             "submitted_at", "created_at", "updated_at",
@@ -105,6 +108,13 @@ class ParticipantApplicationSerializer(serializers.ModelSerializer):
 
     def get_missing(self, obj) -> list[str]:
         return missing_fields(obj) if obj.flow_version == 2 else missing_items(obj)
+
+    def get_status(self, obj) -> str:
+        return operator_desk_state(obj)[0]
+
+    def get_desk_application_id(self, obj) -> str | None:
+        desk_id = operator_desk_state(obj)[1]
+        return str(desk_id) if desk_id else None
 
 
 class ParticipantRegisterSerializer(serializers.Serializer):
@@ -195,6 +205,13 @@ class ParticipantDocumentUploadSerializer(serializers.Serializer):
 
     def validate_title(self, value):
         application = self.context["application"]
+        if application.flow_version == 2:
+            step = application.steps.get("7", {})
+            readiness = step.get("readiness", []) if isinstance(step, dict) else []
+            categories = {entry.get("category") for entry in readiness if isinstance(entry, dict)}
+            if value not in categories or len(value) > 100:
+                raise serializers.ValidationError("Choose a category declared in step 7 first.")
+            return value
         titles = [title for title, _ in REQUIREMENTS[application.sector]["documents"]]
         if value not in titles:
             raise serializers.ValidationError("This sector does not ask for a document with that title.")

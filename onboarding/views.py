@@ -155,7 +155,7 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
             raise PermissionDenied("Only members of this company may change its application.")
         if application.status != ParticipantApplication.Status.DRAFT:
             raise ConflictError("This application has been submitted and can no longer be changed.", code="application_submitted")
-        if application.flow_version != flow_version:
+        if flow_version is not None and application.flow_version != flow_version:
             raise ConflictError("Use the application steps for this company.", code="wrong_application_flow")
         return application, membership
 
@@ -272,19 +272,34 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
     def documents(self, request, pk=None):
         """Upload one document under the title the sector asks for. Any
         member may upload; a second upload under a title replaces the first."""
-        application, _membership = self._locked(pk)
+        application, _membership = self._locked(pk, flow_version=None)
         serializer = ParticipantDocumentUploadSerializer(data=request.data, context={"application": application})
         serializer.is_valid(raise_exception=True)
         upload = serializer.validated_data["file"]
-        document, created = ParticipantDocument.objects.get_or_create(
-            application=application, title=serializer.validated_data["title"],
-            defaults={"file": upload, "original_name": upload.name[:255], "uploaded_by": request.user},
-        )
-        if not created:
-            document.file = upload
-            document.original_name = upload.name[:255]
-            document.uploaded_by = request.user
-            document.save(update_fields=["file", "original_name", "uploaded_by", "updated_at"])
+        title = serializer.validated_data["title"]
+        current = ParticipantDocument.objects.select_for_update().filter(
+            application=application, title=title, is_current=True,
+        ).first()
+        if application.flow_version == 2:
+            if current:
+                current.is_current = False
+                current.save(update_fields=["is_current", "updated_at"])
+            document = ParticipantDocument.objects.create(
+                application=application, title=title, file=upload,
+                original_name=upload.name[:255], uploaded_by=request.user,
+                version=current.version + 1 if current else 1, previous_version=current,
+            )
+        elif current:
+            current.file = upload
+            current.original_name = upload.name[:255]
+            current.uploaded_by = request.user
+            current.save(update_fields=["file", "original_name", "uploaded_by", "updated_at"])
+            document = current
+        else:
+            document = ParticipantDocument.objects.create(
+                application=application, title=title, file=upload,
+                original_name=upload.name[:255], uploaded_by=request.user,
+            )
         record_event(request, "participant.document_uploaded", organisation=application.organisation, title=document.title)
         application = self.get_queryset().get(pk=application.pk)
         return Response(self.get_serializer(application).data, status=status.HTTP_201_CREATED)
