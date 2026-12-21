@@ -1,3 +1,5 @@
+import secrets
+
 from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
@@ -23,6 +25,7 @@ from onboarding.models import (
     RegulatorAccessRequest,
 )
 from onboarding.participants import ADMIN_SECTIONS, SECTIONS
+from onboarding.operator_flow import SECOND_EXPORT_DECLARATION, missing_fields
 from onboarding.serializers import (
     OnboardingOptionSerializer,
     ParticipantApplicationSerializer,
@@ -173,7 +176,20 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
             raise ConflictError("This is a legacy application.", code="wrong_application_flow")
         number = int(step)
         if request.method == "GET":
-            return Response({"step": number, "data": application.steps.get(step, {}), "last_step": application.last_step})
+            data = application.steps.get(step, {})
+            if not data and number == 1:
+                organisation = application.organisation
+                data = {"registeredName": organisation.name, "cacNumber": organisation.registration_number,
+                        "tin": organisation.tax_identifier, "businessEmail": organisation.email,
+                        "businessPhone": organisation.phone_number, "address": organisation.address,
+                        "state": organisation.state}
+            elif not data and number == 2:
+                data = {"fullName": request.user.full_name, "workEmail": request.user.email,
+                        "phone": request.user.phone_number}
+            payload = {"step": number, "data": data, "last_step": application.last_step}
+            if application.sector == "export" and number == 8:
+                payload["second_declaration_text"] = SECOND_EXPORT_DECLARATION
+            return Response(payload)
         application, membership = self._locked(pk, flow_version=2)
         if number in {1, 2, 8} and membership.role not in ADMIN_ROLES:
             raise PermissionDenied("Only your company admin can save this step.")
@@ -189,6 +205,32 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
         application.save(update_fields=["steps", "last_step", "updated_at"])
         record_event(request, "participant.step_saved", organisation=application.organisation, step=number)
         return Response({"step": number, "data": data, "last_step": application.last_step})
+
+    @extend_schema(request=None, responses=ParticipantApplicationSerializer)
+    @action(detail=True, methods=["post"], url_path="submit-operator")
+    @transaction.atomic
+    def submit_operator(self, request, pk=None):
+        application, membership = self._locked(pk, flow_version=2)
+        if membership.role not in ADMIN_ROLES:
+            raise PermissionDenied("Only your company admin can submit this application.")
+        missing = missing_fields(application)
+        if missing:
+            raise ValidationError({"missing": missing, "detail": "The application is not complete yet."})
+        now = timezone.now()
+        prefix = {"export": "BEC-EXP", "processing": "BPC-APP", "warehousing": "BWC-APP"}[application.sector]
+        application.reference = f"{prefix}-{now.year}-{secrets.token_hex(5).upper()}"
+        application.status = ParticipantApplication.Status.SUBMITTED
+        application.submitted_at = now
+        application.submitted_by = request.user
+        application.save(update_fields=["reference", "status", "submitted_at", "submitted_by", "updated_at"])
+        organisation = application.organisation
+        organisation.verification_status = "under_review"
+        organisation.submitted_at = now
+        organisation.save(update_fields=["verification_status", "submitted_at", "updated_at"])
+        review = services.create_operator_desk_record(application)
+        record_event(request, "operator_application.submitted", organisation=organisation,
+                     sector=application.sector, reference=application.reference, desk_application_id=str(review.pk))
+        return Response(self.get_serializer(application).data)
 
     @extend_schema(
         parameters=[OpenApiParameter("section", OpenApiTypes.STR, OpenApiParameter.PATH, enum=SECTIONS)],

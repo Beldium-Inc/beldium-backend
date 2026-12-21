@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 from django.utils import timezone
 
 from common.exceptions import ConflictError
@@ -34,6 +35,8 @@ def register_participant(request, *, sector, name, registration_number="", parti
     """Create the company, make the caller its active owner and open its
     draft application, all in one transaction (BE-O3)."""
     user = request.user
+    if sector in {"export", "processing", "warehousing"} and user.portal and user.portal != sector:
+        raise PermissionDenied("Register this company from its own sector portal.")
     if active_membership_in_sector(user, sector):
         raise ConflictError(
             "You already belong to a company in this sector. The pilot allows one per person.",
@@ -113,6 +116,74 @@ def ensure_sector_profile(organisation):
             state=organisation.state, processing_type=processing_type,
         )
     return None
+
+
+def create_operator_desk_record(application):
+    """Put a version 2 submission in the existing sector desk queue."""
+    profile = ensure_sector_profile(application.organisation)
+    steps = application.steps
+    if application.sector == "export":
+        from export import models as models, services as desk
+
+        review, created = models.ExportApplication.objects.get_or_create(
+            exporter=profile, defaults={
+                "created_by": application.submitted_by, "status": models.ApplicationStatus.SUBMITTED,
+                "submitted_at": application.submitted_at,
+            },
+        )
+        if not created:
+            raise ConflictError("This exporter already has a desk application.", code="desk_application_exists")
+        desk.initialise(review)
+        mapping = {"exporter": (1, 2, 3, 8), "product": (4,), "logistics": (5,), "customs": (6,), "quality": (7,)}
+        for key, numbers in mapping.items():
+            models.DomainReview.objects.filter(application=review, key=key).update(
+                data={f"step{number}": steps.get(str(number), {}) for number in numbers}
+            )
+        desk.lifecycle_email(review, "submitted")
+    elif application.sector == "warehousing":
+        from warehousing import models as models, services as desk
+
+        review, created = models.WarehousingApplication.objects.get_or_create(
+            warehouse=profile, defaults={
+                "created_by": application.submitted_by, "status": models.ApplicationStatus.SUBMITTED,
+                "submitted_at": application.submitted_at,
+            },
+        )
+        if not created:
+            raise ConflictError("This warehouse already has a desk application.", code="desk_application_exists")
+        desk.initialise(review)
+        mapping = {"operator": (1, 2, 8), "storage": (3,), "facility": (4,), "equipment": (5,), "safety": (6,), "quality": (7,)}
+        for key, numbers in mapping.items():
+            models.DomainReview.objects.filter(application=review, key=key).update(
+                data={f"step{number}": steps.get(str(number), {}) for number in numbers}
+            )
+        desk.lifecycle_email(review, "submitted")
+    elif application.sector == "processing":
+        from processing import models as models
+
+        identity = steps.get("1", {})
+        services = steps.get("3", {})
+        review = models.ProcessingApplication.objects.create(
+            processor=profile, organisation=application.organisation,
+            created_by=application.submitted_by, company=application.organisation.name,
+            rc_number=application.organisation.registration_number,
+            tin=application.organisation.tax_identifier,
+            processing_type=profile.processing_type,
+            state=identity.get("state", ""), lga=identity.get("lga", ""),
+            contact_name=steps.get("2", {}).get("fullName", ""),
+            contact_email=steps.get("2", {}).get("workEmail", ""),
+            contact_phone=steps.get("2", {}).get("phone", ""),
+            capacity=str(services.get("monthlyCapacityKg", "")),
+            submitted_on=application.submitted_at.date(),
+        )
+        mapping = {"corporate": (1, 2, 8), "operational": (3,), "facility": (4,), "equipment": (5,), "regulatory": (6,), "quality": (7,)}
+        for key in models.SectionKey.values:
+            numbers = mapping.get(key, ())
+            models.ApplicationSection.objects.create(
+                application=review, key=key,
+                fields=[{"label": f"Operator application step {number}", "value": steps.get(str(number), {})} for number in numbers],
+            )
+    return review
 
 
 # The answers in the company section that the organisation's own profile

@@ -11,6 +11,7 @@ from rest_framework.test import APITestCase
 from accounts.models import User
 from accounts.portal import portal_for_origin
 from onboarding.models import ParticipantApplication
+from onboarding.operator_flow import COMMON, SECTOR_FIELDS, SECOND_EXPORT_DECLARATION
 from organisations.models import Organisation, OrganisationMembership, OrganisationType
 
 
@@ -96,6 +97,7 @@ class SectorPortalTests(APITestCase):
         self.assertEqual(created.data["flow_version"], 2)
         application_id = created.data["id"]
         step_url = reverse("participant-application-step", args=[application_id, 1])
+        self.assertEqual(self.client.get(step_url).data["data"]["registeredName"], "New Exporter Ltd")
         saved = self.client.patch(step_url, {"registeredName": "New Exporter Ltd"}, format="json")
         self.assertEqual(saved.status_code, 200, saved.data)
         self.assertEqual(self.client.get(step_url).data["data"]["registeredName"], "New Exporter Ltd")
@@ -108,3 +110,51 @@ class SectorPortalTests(APITestCase):
             "legalName": "Changed through old form",
         }, format="json")
         self.assertEqual(legacy.status_code, 409, legacy.data)
+
+    def test_compliance_account_cannot_register_an_operator_company(self):
+        user = User.objects.create_user("compliance@example.test", "SafePassword-2026!", portal="compliance")
+        self.client.force_authenticate(user)
+        response = self.client.post(reverse("participant-application-list"), {
+            "sector": "export", "name": "Wrong Portal Ltd",
+        }, format="json")
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertFalse(ParticipantApplication.objects.exists())
+
+    def test_operator_submit_requires_all_steps_and_creates_desk_record(self):
+        from export.models import ExportApplication
+        from processing.models import ProcessingApplication
+        from warehousing.models import WarehousingApplication
+
+        desk_models = {"export": ExportApplication, "processing": ProcessingApplication,
+                       "warehousing": WarehousingApplication}
+        for sector in SITES:
+            with self.subTest(sector=sector):
+                owner = User.objects.create_user(f"submit-{sector}@example.test", "SafePassword-2026!", portal=sector)
+                self.client.force_authenticate(owner)
+                created = self.client.post(reverse("participant-application-list"), {
+                    "sector": sector, "name": f"{sector} submit company", "registration_number": f"RC-{sector}",
+                }, format="json")
+                self.assertEqual(created.status_code, 201, created.data)
+                app_id = created.data["id"]
+                submit_url = reverse("participant-application-submit-operator", args=[app_id])
+                self.assertEqual(self.client.post(submit_url).status_code, 400)
+                for number in range(1, 9):
+                    fields = COMMON.get(number, ()) + SECTOR_FIELDS[sector].get(number, ())
+                    data = {field: True if field in {"authorised", "accurate", "authority", "notApproval"}
+                            else [{"name": "example"}] if field in {"facilities", "equipment", "readiness"}
+                            else ["example"] if field == "mineralProducts"
+                            else "example" for field in fields}
+                    if number == 8 and sector == "export":
+                        data["secondDeclarationConfirmed"] = True
+                    saved = self.client.patch(reverse("participant-application-step", args=[app_id, number]), data, format="json")
+                    self.assertEqual(saved.status_code, 200, saved.data)
+                if sector == "export":
+                    declaration = self.client.get(reverse("participant-application-step", args=[app_id, 8]))
+                    self.assertEqual(declaration.data["second_declaration_text"], SECOND_EXPORT_DECLARATION)
+                submitted = self.client.post(submit_url)
+                self.assertEqual(submitted.status_code, 200, submitted.data)
+                self.assertTrue(submitted.data["reference"])
+                self.assertEqual(submitted.data["status"], "submitted")
+                self.assertEqual(desk_models[sector].objects.count(), 1)
+                self.assertEqual(self.client.patch(reverse("participant-application-step", args=[app_id, 1]),
+                                                   {"registeredName": "changed"}, format="json").status_code, 409)

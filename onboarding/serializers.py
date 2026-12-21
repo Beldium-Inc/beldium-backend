@@ -12,6 +12,7 @@ from onboarding.models import (
     RegulatorAccessRequest,
 )
 from onboarding.participants import REQUIREMENTS, TYPE_FOR_SECTOR, missing_items
+from onboarding.operator_flow import missing_fields
 from organisations.models import ADMIN_ROLES, SECTOR_SLUGS, ParticipantSubtype
 
 
@@ -103,7 +104,7 @@ class ParticipantApplicationSerializer(serializers.ModelSerializer):
         )
 
     def get_missing(self, obj) -> list[str]:
-        return missing_items(obj)
+        return missing_fields(obj) if obj.flow_version == 2 else missing_items(obj)
 
 
 class ParticipantRegisterSerializer(serializers.Serializer):
