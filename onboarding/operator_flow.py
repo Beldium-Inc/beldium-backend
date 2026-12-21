@@ -43,6 +43,8 @@ SECTOR_FIELDS = {
     },
 }
 
+READINESS_COUNTS = {"export": 24, "processing": 21, "warehousing": 8}
+
 
 def _filled(value):
     if value is None or value is False:
@@ -89,6 +91,8 @@ def missing_fields(application):
     step_seven = application.steps.get("7", {})
     readiness = step_seven.get("readiness", []) if isinstance(step_seven, dict) else []
     if isinstance(readiness, list):
+        if len(readiness) != READINESS_COUNTS[application.sector]:
+            missing.append("steps.7.readiness.count")
         categories = [entry.get("category") for entry in readiness if isinstance(entry, dict) and isinstance(entry.get("category"), str)]
         if len(categories) != len(set(categories)):
             missing.append("steps.7.readiness.duplicate_category")

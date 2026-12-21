@@ -13,7 +13,7 @@ from rest_framework.test import APITestCase
 from accounts.models import User
 from accounts.portal import portal_for_origin
 from onboarding.models import ParticipantApplication, ParticipantDocument
-from onboarding.operator_flow import COMMON, SECTOR_FIELDS, SECOND_EXPORT_DECLARATION
+from onboarding.operator_flow import COMMON, SECTOR_FIELDS, SECOND_EXPORT_DECLARATION, READINESS_COUNTS
 from organisations.models import Organisation, OrganisationMembership, OrganisationType
 
 
@@ -181,18 +181,29 @@ class SectorPortalTests(APITestCase):
                             else "example" for field in fields}
                     if number == 8 and sector == "export":
                         data["secondDeclarationConfirmed"] = True
-                    if number == 7 and sector == "warehousing":
-                        data["readiness"][0].update({"reference": "REF-001", "status": "ready"})
+                    if number == 7:
+                        data["readiness"] = [
+                            {"category": f"category_{index}", "ready": index == 0,
+                             **({"reference": f"REF-{index}", "status": "ready"} if sector == "warehousing" else {})}
+                            for index in range(READINESS_COUNTS[sector])
+                        ]
                     saved = self.client.patch(reverse("participant-application-step", args=[app_id, number]), data, format="json")
                     self.assertEqual(saved.status_code, 200, saved.data)
                 if sector == "export":
                     declaration = self.client.get(reverse("participant-application-step", args=[app_id, 8]))
                     self.assertEqual(declaration.data["second_declaration_text"], SECOND_EXPORT_DECLARATION)
+                readiness_url = reverse("participant-application-step", args=[app_id, 7])
+                readiness = self.client.get(readiness_url).data["data"]
+                self.client.patch(readiness_url, {"readiness": readiness["readiness"][:-1]}, format="json")
+                incomplete = self.client.post(submit_url)
+                self.assertEqual(incomplete.status_code, 400, incomplete.data)
+                self.assertIn("steps.7.readiness.count", incomplete.data["error"]["details"]["missing"])
+                self.client.patch(readiness_url, readiness, format="json")
                 with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
                     for version in (1, 2):
                         upload = SimpleUploadedFile(f"corporate-{version}.pdf", b"%PDF-1.4 test", content_type="application/pdf")
                         evidence = self.client.post(reverse("participant-application-documents", args=[app_id]), {
-                            "title": "corporate_registration", "file": upload,
+                            "title": "category_0", "file": upload,
                         }, format="multipart")
                         self.assertEqual(evidence.status_code, 201, evidence.data)
                     submitted = self.client.post(submit_url)
