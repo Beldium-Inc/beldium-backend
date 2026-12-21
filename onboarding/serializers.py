@@ -75,6 +75,7 @@ class ParticipantApplicationSerializer(serializers.ModelSerializer):
         model = ParticipantApplication
         fields = [
             "id", "sector", "status", "participant_subtype", "organisation",
+            "flow_version", "steps", "last_step", "reference",
             "company", "operations", "sites", "representative", "declarations",
             "documents", "my_role", "can_submit", "missing",
             "submitted_at", "created_at", "updated_at",

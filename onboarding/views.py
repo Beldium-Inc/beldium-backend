@@ -138,7 +138,7 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
             organisation=application.organisation, user=self.request.user, is_active=True,
         ).first()
 
-    def _locked(self, pk):
+    def _locked(self, pk, *, flow_version=1):
         """The application, locked for this transaction, checked against the
         caller's own memberships rather than any id they sent."""
         visible = get_object_or_404(self.get_queryset(), pk=pk)
@@ -152,6 +152,8 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
             raise PermissionDenied("Only members of this company may change its application.")
         if application.status != ParticipantApplication.Status.DRAFT:
             raise ConflictError("This application has been submitted and can no longer be changed.", code="application_submitted")
+        if application.flow_version != flow_version:
+            raise ConflictError("Use the application steps for this company.", code="wrong_application_flow")
         return application, membership
 
     @extend_schema(request=ParticipantRegisterSerializer, responses={201: ParticipantApplicationSerializer})
@@ -160,6 +162,33 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
         serializer.is_valid(raise_exception=True)
         application = services.register_participant(request, **serializer.validated_data)
         return Response(self.get_serializer(application).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(request=OpenApiTypes.OBJECT, responses=OpenApiTypes.OBJECT)
+    @action(detail=True, methods=["get", "patch"], url_path=r"steps/(?P<step>[1-8])")
+    @transaction.atomic
+    def step(self, request, pk=None, step=None):
+        """Persist one step of the new operator application across sessions."""
+        application = self.get_object()
+        if application.flow_version != 2:
+            raise ConflictError("This is a legacy application.", code="wrong_application_flow")
+        number = int(step)
+        if request.method == "GET":
+            return Response({"step": number, "data": application.steps.get(step, {}), "last_step": application.last_step})
+        application, membership = self._locked(pk, flow_version=2)
+        if number in {1, 2, 8} and membership.role not in ADMIN_ROLES:
+            raise PermissionDenied("Only your company admin can save this step.")
+        data = request.data
+        if not isinstance(data, dict):
+            raise ValidationError({"data": "Send a JSON object for this step."})
+        if len(str(data)) > 100_000:
+            raise ValidationError({"data": "This step is too large."})
+        steps = dict(application.steps)
+        steps[step] = data
+        application.steps = steps
+        application.last_step = max(application.last_step, number)
+        application.save(update_fields=["steps", "last_step", "updated_at"])
+        record_event(request, "participant.step_saved", organisation=application.organisation, step=number)
+        return Response({"step": number, "data": data, "last_step": application.last_step})
 
     @extend_schema(
         parameters=[OpenApiParameter("section", OpenApiTypes.STR, OpenApiParameter.PATH, enum=SECTIONS)],

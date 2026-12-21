@@ -85,11 +85,20 @@ class ParticipantApplication(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
         SUBMITTED = "submitted", "Submitted"
+        UNDER_REVIEW = "under_review", "Under review"
+        INFORMATION_REQUESTED = "information_requested", "Information requested"
+        RESUBMITTED = "resubmitted", "Resubmitted"
+        VERIFICATION_COMPLETED = "verification_completed", "Verification completed"
+        DECISION_RECORDED = "decision_recorded", "Decision recorded"
 
     organisation = models.OneToOneField(Organisation, on_delete=models.CASCADE, related_name="participant_application")
     sector = models.CharField(max_length=20, choices=SECTOR_CHOICES, db_index=True)
     participant_subtype = models.CharField(max_length=20, choices=ParticipantSubtype.choices, blank=True, default="")
-    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    status = models.CharField(max_length=32, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    flow_version = models.PositiveSmallIntegerField(default=1, db_index=True)
+    steps = models.JSONField(default=dict, blank=True)
+    last_step = models.PositiveSmallIntegerField(default=1)
+    reference = models.CharField(max_length=50, blank=True, unique=True, null=True)
     company = models.JSONField(default=dict, blank=True)
     operations = models.JSONField(default=dict, blank=True)
     sites = models.JSONField(default=list, blank=True)

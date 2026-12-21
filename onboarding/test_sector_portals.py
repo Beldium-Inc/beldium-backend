@@ -85,3 +85,26 @@ class SectorPortalTests(APITestCase):
                 key = "exporters" if sector == "export" else "warehouses"
                 self.assertEqual(len(sector_me.data[key]), 1)
                 self.assertEqual(sector_me.data[key][0]["name"], organisation.name)
+
+    def test_new_operator_draft_saves_steps_and_legacy_form_is_locked(self):
+        owner = User.objects.create_user("export-owner@example.test", "SafePassword-2026!", portal="export")
+        self.client.force_authenticate(owner)
+        created = self.client.post(reverse("participant-application-list"), {
+            "sector": "export", "name": "New Exporter Ltd", "registration_number": "RC-2026-001",
+        }, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data["flow_version"], 2)
+        application_id = created.data["id"]
+        step_url = reverse("participant-application-step", args=[application_id, 1])
+        saved = self.client.patch(step_url, {"registeredName": "New Exporter Ltd"}, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(self.client.get(step_url).data["data"]["registeredName"], "New Exporter Ltd")
+        outsider = User.objects.create_user("outsider@example.test", "SafePassword-2026!", portal="export")
+        self.client.force_authenticate(outsider)
+        self.assertEqual(self.client.get(step_url).status_code, 404)
+        self.assertEqual(self.client.patch(step_url, {"registeredName": "Stolen"}, format="json").status_code, 404)
+        self.client.force_authenticate(owner)
+        legacy = self.client.patch(reverse("participant-application-save-section", args=[application_id, "company"]), {
+            "legalName": "Changed through old form",
+        }, format="json")
+        self.assertEqual(legacy.status_code, 409, legacy.data)

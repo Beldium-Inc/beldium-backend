@@ -67,6 +67,7 @@ def register_participant(request, *, sector, name, registration_number="", parti
     application = ParticipantApplication.objects.create(
         organisation=organisation,
         sector=sector,
+        flow_version=2 if user.portal == sector and sector in {"export", "processing", "warehousing"} else 1,
         participant_subtype=participant_subtype,
         company={"legalName": name, "rcNumber": registration_number} if registration_number else {"legalName": name},
         created_by=user,
