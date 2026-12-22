@@ -23,6 +23,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.html import escape
 
+from accounts.branding import brand_for_organisation, sender_for
 from common.models import LifecycleEmail, LifecycleEmailStatus, LifecycleEvent
 
 logger = logging.getLogger(__name__)
@@ -47,13 +48,13 @@ def _date(when):
     return timezone.localtime(when).strftime("%d %b %Y") if when else timezone.localdate().strftime("%d %b %Y")
 
 
-def compose(event, *, label, reference, when=None):
+def compose(event, *, label, reference, when=None, brand="Beldium"):
     """Subject, body lines and link label for one milestone."""
     day = _date(when)
     ref = reference or "not yet assigned"
     if event == SUBMITTED:
         return (
-            f"Beldium: we received your {label} application ({ref})",
+            f"{brand}: we received your {label} application ({ref})",
             [
                 f"We received your {label} application on {day}.",
                 f"Reference: {ref}",
@@ -65,7 +66,7 @@ def compose(event, *, label, reference, when=None):
         )
     if event == PICKED_UP:
         return (
-            f"Beldium: your {label} application is under review ({ref})",
+            f"{brand}: your {label} application is under review ({ref})",
             [
                 f"A Beldium compliance officer started reviewing your {label} application on {day}.",
                 f"Reference: {ref}",
@@ -74,7 +75,7 @@ def compose(event, *, label, reference, when=None):
             "View your application",
         )
     return (
-        f"Beldium: your {label} application is fully verified ({ref})",
+        f"{brand}: your {label} application is fully verified ({ref})",
         [
             f"Your {label} application was fully verified on {day}.",
             "Status: Verified",
@@ -126,14 +127,15 @@ def record(event, *, sector, application, reference, recipient, link, organisati
     if event == VERIFIED:
         cycle = ""
     label = label or SECTOR_LABELS.get(sector, sector)
-    subject, lines, link_label = compose(event, label=label, reference=reference, when=when)
+    brand = brand_for_organisation(organisation, sector)
+    subject, lines, link_label = compose(event, label=label, reference=reference, when=when, brand=brand)
     application_type = f"{application._meta.app_label}.{application._meta.model_name}"
     try:
         with transaction.atomic():
             row, created = LifecycleEmail.objects.get_or_create(
                 application_type=application_type, application_id=str(application.pk), event=event, cycle=cycle,
                 defaults={
-                    "sector": sector, "reference": reference or "", "organisation": organisation,
+                    "sector": sector, "brand": brand, "reference": reference or "", "organisation": organisation,
                     "recipient": recipient or "", "subject": subject, "link": link,
                     "body": "\n".join([*lines, f"{link_label}: {link}"]),
                 },
@@ -168,11 +170,11 @@ def dispatch(row_id):
     return thread
 
 
-def _html(body, link):
+def _html(body, link, brand="Beldium"):
     lines = body.split("\n")
     text = [line for line in lines if not line.endswith(link)] if link else lines
     label = next((line.split(": ", 1)[0] for line in lines if link and line.endswith(link)), "Open Beldium")
-    return "".join(f"<p>{escape(line)}</p>" for line in text) + (
+    return f"<p><strong>{escape(brand)}</strong></p>" + "".join(f"<p>{escape(line)}</p>" for line in text) + (
         f'<p><a href="{escape(link)}">{escape(label)}</a></p>' if link else ""
     )
 
@@ -191,9 +193,9 @@ def deliver(row_id):
         else:
             try:
                 message = EmailMultiAlternatives(
-                    subject=row.subject, body=row.body, from_email=settings.DEFAULT_FROM_EMAIL, to=[row.recipient],
+                    subject=row.subject, body=row.body, from_email=sender_for(row.brand), to=[row.recipient],
                 )
-                message.attach_alternative(_html(row.body, row.link), "text/html")
+                message.attach_alternative(_html(row.body, row.link, row.brand), "text/html")
                 message.send(fail_silently=False)
             except Exception as error:  # the provider's reason is what the log needs
                 logger.exception("Lifecycle email failed", extra={"lifecycle_email_id": str(row.pk)})

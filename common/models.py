@@ -59,6 +59,7 @@ class LifecycleEmail(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
     sector = models.CharField(max_length=20, db_index=True)
+    brand = models.CharField(max_length=120, default="Beldium")
     # Which application table, e.g. "logistics.application", and the row id.
     application_type = models.CharField(max_length=60)
     application_id = models.CharField(max_length=64, db_index=True)

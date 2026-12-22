@@ -1,4 +1,5 @@
 """Deterministic review gates and idempotent expiry monitoring."""
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -10,7 +11,7 @@ from compliance.logistics_documents import (
     LOGISTICS_DOCUMENT_CONDITIONS, LOGISTICS_DOCUMENT_DOMAINS, LOGISTICS_DOCUMENT_TITLES, LOGISTICS_DOCUMENTS,
     LOGISTICS_REQUIRED_DOCUMENT_TYPES,
 )
-from logistics import metadata, mineral, models as m
+from logistics import data_platform, metadata, mineral, models as m
 
 EDITABLE = {'draft', 'awaiting_information', 'rejected'}
 REVIEWABLE = {'under_review', 'awaiting_information', 'conditionally_approved'}
@@ -298,12 +299,36 @@ def evidence_checks(application, data):
             'review_tags': metadata.advise(found, issued_on=data.get('issued_on'), duplicates=list(duplicates))}
 
 
+def pass_blockers(application, section):
+    """Current reasons a domain cannot hold a passed verdict."""
+    if not section.applicable:
+        return []
+    reasons = []
+    if not section.data:
+        reasons.append('section_data')
+    if section.key == m.Domain.DATA:
+        reasons.extend(data_platform.missing(section.data or {}))
+    documents = application.documents.filter(domain=section.key, is_current=True)
+    required = {key for key in LOGISTICS_REQUIRED_DOCUMENT_TYPES if LOGISTICS_DOCUMENT_DOMAINS[key] == section.key}
+    if section.key == m.Domain.DATA and getattr(settings, 'LOGISTICS_DATA_EVIDENCE_REQUIRED', False):
+        required.add('logistics_data_protection_evidence')
+    supplied = set(documents.values_list('document_type', flat=True))
+    reasons.extend(f'document:{key}' for key in sorted(required - supplied))
+    if documents.exclude(status='verified').exists():
+        reasons.append('documents_not_verified')
+    if documents.filter(expires_on__lt=timezone.localdate()).exists():
+        reasons.append('documents_expired')
+    return reasons
+
+
 def progress(application):
     sections = list(application.sections.all())
     required = [section for section in sections if section.applicable]
     supplied = set(valid_documents(application).values_list('document_type', flat=True))
-    missing_data = [section.key for section in required if not section.data]
+    missing_data = [section.key for section in required if not section.data or (section.key == m.Domain.DATA and data_platform.missing(section.data))]
     missing_types = LOGISTICS_REQUIRED_DOCUMENT_TYPES - supplied
+    if getattr(settings, 'LOGISTICS_DATA_EVIDENCE_REQUIRED', False) and 'logistics_data_protection_evidence' not in supplied:
+        missing_types.add('logistics_data_protection_evidence')
     missing_evidence = sorted({LOGISTICS_DOCUMENT_DOMAINS[key] for key in missing_types})
     checks = {
         'account': bool(application.created_by.is_active and application.created_by.email_verified_at),
@@ -346,6 +371,10 @@ def require_approval(application, conditional=False):
     allowed = {'passed', 'attention'} if conditional else {'passed'}
     if application.sections.filter(applicable=True).exclude(status__in=allowed).exists():
         raise ConflictError('Complete the required domain sign-offs.', code='domains_not_cleared')
+    blocked = {section.key: pass_blockers(application, section) for section in application.sections.filter(applicable=True)}
+    blocked = {key: reasons for key, reasons in blocked.items() if reasons}
+    if blocked:
+        raise ConflictError('Passed domains have outstanding requirements.', code='domain_evidence_incomplete', details={'domains': blocked})
     # A verdict with nothing behind it (recorded while the domain was not
     # applicable, or before the applicant supplied it) is not a pass.
     empty = [s.key for s in application.sections.filter(applicable=True, status='passed') if not s.data]

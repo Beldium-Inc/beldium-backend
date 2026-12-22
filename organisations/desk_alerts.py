@@ -15,6 +15,7 @@ from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
 from django.utils.html import escape
 
+from accounts.branding import brand_for_sector, sender_for
 from accounts.models import User
 from organisations import access
 from organisations.models import Organisation, OrganisationMembership, OrganisationType
@@ -66,13 +67,13 @@ def desk_link(sector):
     return f"{settings.FRONTEND_URL.rstrip('/')}{DESK_PATHS.get(sector, '/')}"
 
 
-def _send(subject, lines, link, link_label, recipients, log_extra):
+def _send(subject, lines, link, link_label, recipients, log_extra, brand):
     body = "\n".join([*lines, f"{link_label}: {link}"])
-    html = "".join(f"<p>{escape(line)}</p>" for line in lines) + f'<p><a href="{escape(link)}">{escape(link_label)}</a></p>'
+    html = f"<p><strong>{escape(brand)}</strong></p>" + "".join(f"<p>{escape(line)}</p>" for line in lines) + f'<p><a href="{escape(link)}">{escape(link_label)}</a></p>'
     for recipient in recipients:
         try:
             message = EmailMultiAlternatives(
-                subject=subject, body=body, from_email=settings.DEFAULT_FROM_EMAIL, to=[recipient],
+                subject=subject, body=body, from_email=sender_for(brand), to=[recipient],
             )
             message.attach_alternative(html, "text/html")
             message.send(fail_silently=False)
@@ -87,7 +88,8 @@ def alert_desk(sector, subject, lines, *, link_label="Open the applications queu
     if not recipients:
         logger.info("No verified compliance partner to alert", extra={"sector": sector, **(log_extra or {})})
         return None
-    args = (subject, list(lines), desk_link(sector), link_label, recipients, log_extra or {})
+    brand = brand_for_sector(sector)
+    args = (f"{brand}: {subject}", list(lines), desk_link(sector), link_label, recipients, log_extra or {}, brand)
 
     def run():
         from django.db import close_old_connections
