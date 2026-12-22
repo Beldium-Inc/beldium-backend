@@ -90,6 +90,13 @@ LOGISTICS_PORTAL_ORIGINS = config(
 # drivers, so the options screen links out to them.
 MINER_PORTAL_URL = config("MINER_PORTAL_URL", default=MINER_PORTAL_ORIGINS[0] if MINER_PORTAL_ORIGINS else "")
 LOGISTICS_PORTAL_URL = config("LOGISTICS_PORTAL_URL", default=LOGISTICS_PORTAL_ORIGINS[0] if LOGISTICS_PORTAL_ORIGINS else "")
+LOGISTICS_DATA_DECLARATION_REQUIRED = config("LOGISTICS_DATA_DECLARATION_REQUIRED", default=True, cast=bool)
+LOGISTICS_DATA_SHARING_CONSENT_REQUIRED = config("LOGISTICS_DATA_SHARING_CONSENT_REQUIRED", default=True, cast=bool)
+LOGISTICS_DRIVER_TRACKING_NOTICE_REQUIRED = config("LOGISTICS_DRIVER_TRACKING_NOTICE_REQUIRED", default=True, cast=bool)
+LOGISTICS_DATA_CONTACT_REQUIRED = config("LOGISTICS_DATA_CONTACT_REQUIRED", default=False, cast=bool)
+LOGISTICS_NDPC_STATUS_REQUIRED = config("LOGISTICS_NDPC_STATUS_REQUIRED", default=False, cast=bool)
+LOGISTICS_DATA_EVIDENCE_REQUIRED = config("LOGISTICS_DATA_EVIDENCE_REQUIRED", default=False, cast=bool)
+LOGISTICS_PLATFORM_INTEGRATION_REQUIRED = config("LOGISTICS_PLATFORM_INTEGRATION_REQUIRED", default=False, cast=bool)
 # The Quality & Control site. Invitation links to a Q&C organisation open here,
 # because the sign-up screen takes its sector from the site's host name.
 QUALITY_PORTAL_URL = config(

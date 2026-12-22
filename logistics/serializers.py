@@ -204,9 +204,15 @@ class GrantSerializer(serializers.ModelSerializer):
 
 
 class DomainSerializer(serializers.ModelSerializer):
+    pass_blockers = serializers.SerializerMethodField()
+
+    def get_pass_blockers(self, obj):
+        from logistics.services import pass_blockers
+        return pass_blockers(obj.application, obj)
+
     class Meta:
         model = m.DomainReview
-        fields = ['key', 'data', 'applicable', 'status', 'score', 'review_notes', 'reviewed_at']
+        fields = ['key', 'data', 'applicable', 'status', 'score', 'review_notes', 'reviewed_at', 'pass_blockers']
         read_only_fields = fields
 
 

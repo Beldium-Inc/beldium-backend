@@ -56,6 +56,21 @@ class LifecycleServiceTests(TestCase):
         html = message.alternatives[0][0]
         self.assertIn('<a href="https://logistics.example.test/portal">View your application</a>', html)
 
+    def test_operator_brand_is_saved_for_retry(self):
+        row = self.record()
+        row.refresh_from_db()
+        self.assertEqual(row.brand, "Beldium Logistics Compliance")
+        with self.captureOnCommitCallbacks(execute=True):
+            branded = lifecycle.record(
+                lifecycle.PICKED_UP, sector="logistics", application=self.application,
+                organisation=self.application, reference="BLD-LOG-1", recipient="ops@sample.test",
+                link="https://logistics.example.test/portal", cycle="round-1",
+            )
+        branded.refresh_from_db()
+        self.assertEqual(branded.brand, "Beldium Logistics")
+        self.assertIn("Beldium Logistics", mail.outbox[-1].subject)
+        self.assertIn("Beldium Logistics", mail.outbox[-1].from_email)
+
     def test_repeating_the_same_milestone_sends_nothing(self):
         self.record()
         self.assertIsNone(self.record())
