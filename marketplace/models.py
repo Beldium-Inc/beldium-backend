@@ -21,6 +21,18 @@ def order_reference():
     return f"BLD-MKT-ORD-{timezone.now().year}-{secrets.token_hex(4).upper()}"
 
 
+def payment_reference():
+    return f"MKT-PAY-{secrets.token_hex(16).upper()}"
+
+
+def escrow_reference():
+    return f"MKT-ESC-{secrets.token_hex(16).upper()}"
+
+
+def shipping_reference():
+    return f"MKT-SHIP-{secrets.token_hex(16).upper()}"
+
+
 class SellerStatus(models.TextChoices):
     DRAFT = "draft", "Draft"
     PENDING_REVIEW = "pending_review", "Pending review"
@@ -189,8 +201,8 @@ class MarketplaceOrder(TimeStampedModel):
     currency = models.CharField(max_length=3, default="NGN")
     status = models.CharField(max_length=30, choices=OrderStatus.choices, default=OrderStatus.PENDING_PAYMENT, db_index=True)
     payment_status = models.CharField(max_length=20, choices=PaymentStatus.choices, default=PaymentStatus.PENDING)
-    payment_reference = models.CharField(max_length=120, blank=True)
-    escrow_reference = models.CharField(max_length=120, blank=True)
+    payment_reference = models.CharField(max_length=120, default=payment_reference, editable=False)
+    escrow_reference = models.CharField(max_length=120, default=escrow_reference, editable=False)
     delivery_address = models.TextField(blank=True)
     shipping_reference = models.CharField(max_length=120, blank=True)
     placed_at = models.DateTimeField(auto_now_add=True)
@@ -198,6 +210,7 @@ class MarketplaceOrder(TimeStampedModel):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["payment_reference"], condition=~models.Q(payment_reference=""), name="unique_marketplace_payment_reference")]
 
 
 class MarketplaceLicense(TimeStampedModel):

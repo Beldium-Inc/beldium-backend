@@ -43,6 +43,9 @@ if DEPLOYED:
         )
 
 SECRET_KEY = config("SECRET_KEY", default="unsafe-development-key-change-this-before-any-real-deployment-2026")
+# Empty until a payment provider or trusted relay is configured. The receive
+# endpoint refuses all events without this independent shared secret.
+MARKETPLACE_PAYMENT_WEBHOOK_SECRET = config("MARKETPLACE_PAYMENT_WEBHOOK_SECRET", default="").strip()
 DEBUG = str(config("DEBUG", default="false")).strip().lower() in {"1", "true", "yes", "on", "debug", "development"}
 if DEBUG and DEPLOYED:
     raise ImproperlyConfigured(f"DEBUG must be off when ENVIRONMENT={ENVIRONMENT}.")

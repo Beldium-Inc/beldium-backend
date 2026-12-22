@@ -159,7 +159,7 @@ class OrderSerializer(serializers.ModelSerializer):
         model = m.MarketplaceOrder
         ref_name = "MarketplaceOrder"
         fields = "__all__"
-        read_only_fields = ["id", "reference", "buyer", "unit_price", "currency", "status", "payment_status", "placed_at", "fulfilled_at", "created_at", "updated_at"]
+        read_only_fields = ["id", "reference", "buyer", "unit_price", "currency", "status", "payment_status", "payment_reference", "escrow_reference", "shipping_reference", "placed_at", "fulfilled_at", "created_at", "updated_at"]
 
     @extend_schema_field(OpenApiTypes.STR)
     def get_total(self, obj):
@@ -176,7 +176,7 @@ class OrderSerializer(serializers.ModelSerializer):
 
 
 class FulfillOrderSerializer(serializers.Serializer):
-    shipping_reference = serializers.CharField(max_length=120)
+    pass
 
 
 class PaymentWebhookSerializer(serializers.Serializer):
@@ -184,6 +184,8 @@ class PaymentWebhookSerializer(serializers.Serializer):
     event_id = serializers.CharField(max_length=120)
     event_type = serializers.CharField(max_length=80)
     payment_reference = serializers.CharField(max_length=120)
+    amount = serializers.DecimalField(max_digits=28, decimal_places=2, min_value=0)
+    currency = serializers.CharField(max_length=3, min_length=3)
     status = serializers.ChoiceField(choices=["paid", "failed", "refunded"])
     payload = serializers.DictField(required=False)
 

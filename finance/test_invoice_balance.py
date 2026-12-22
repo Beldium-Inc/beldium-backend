@@ -191,3 +191,48 @@ class InvoiceBalanceTests(APITestCase):
 
     def test_outstanding_requires_sign_in(self):
         self.assertEqual(self.client.get(reverse("finance-invoice-outstanding")).status_code, 401)
+
+    def test_only_seller_finance_roles_or_staff_can_issue_invoice(self):
+        viewer = User.objects.create_user("viewer@example.com", "Password-2026!")
+        OrganisationMembership.objects.create(organisation=self.seller, user=viewer, role="read_only")
+        partner = Organisation.objects.create(
+            name="Finance Partner", organisation_type="compliance_partner", verification_status="verified",
+        )
+        reviewer = User.objects.create_user("reviewer@example.com", "Password-2026!")
+        OrganisationMembership.objects.create(organisation=partner, user=reviewer, role="reviewer")
+        payload = {
+            "seller_organisation": str(self.seller.id),
+            "buyer_organisation": str(self.buyer.id), "amount": "100.00",
+        }
+        for user in (self.buyer_user, self.other_user, viewer, reviewer):
+            with self.subTest(user=user.email):
+                self.client.force_authenticate(user)
+                self.assertEqual(self.client.post(reverse("finance-invoice-list"), payload, format="json").status_code, 403)
+        self.client.force_authenticate(self.seller_user)
+        self.assertEqual(self.client.post(reverse("finance-invoice-list"), payload, format="json").status_code, 201)
+        staff = User.objects.create_user("finance-staff@example.com", "Password-2026!", is_staff=True)
+        self.client.force_authenticate(staff)
+        self.assertEqual(self.client.post(reverse("finance-invoice-list"), payload, format="json").status_code, 201)
+
+    def test_buyer_wrong_company_and_seller_viewer_cannot_record_payment(self):
+        viewer = User.objects.create_user("viewer@example.com", "Password-2026!")
+        OrganisationMembership.objects.create(organisation=self.seller, user=viewer, role="read_only")
+        payload = {"invoice": str(self.invoice.id), "amount": "10.00"}
+        for user in (self.buyer_user, self.other_user, viewer):
+            with self.subTest(user=user.email):
+                self.client.force_authenticate(user)
+                self.assertEqual(self.client.post(reverse("finance-payment-list"), payload, format="json").status_code, 403)
+        self.assertFalse(self.invoice.payments.exists())
+
+    def test_invoice_parties_cannot_be_changed_after_creation(self):
+        self.client.force_authenticate(self.seller_user)
+        for field, organisation in (("seller_organisation", self.other), ("buyer_organisation", self.other)):
+            with self.subTest(field=field):
+                response = self.client.patch(
+                    reverse("finance-invoice-detail", args=[self.invoice.id]),
+                    {field: str(organisation.id)}, format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+        self.invoice.refresh_from_db()
+        self.assertEqual(self.invoice.seller_organisation_id, self.seller.id)
+        self.assertEqual(self.invoice.buyer_organisation_id, self.buyer.id)
