@@ -20,14 +20,11 @@ BRANDS = {
     "finance": "Beldium Finance Compliance",
 }
 OPERATOR_BRANDS = {
-    "mining": "Beldium Mining", "processing": "Beldium Processing", "export": "Beldium Export",
-    "quality": "Beldium Quality & Control", "warehousing": "Beldium Warehousing",
-    "logistics": "Beldium Logistics", "marketplace": "Beldium Marketplace",
-}
-OPERATOR_BRANDS = {
+    "mining": "Beldium Mining", "logistics": "Beldium Logistics",
     "export": "Beldium Export",
     "processing": "Beldium Processing",
     "warehousing": "Beldium Warehousing",
+    "marketplace": "Beldium Marketplace",
 }
 # Used when no sector is known yet, for example a verification code sent
 # before the person has chosen or joined anything. Never guesses a sector.
@@ -72,14 +69,6 @@ def brand_for_user(user):
 
 
 def brand_for_organisation(organisation, sector):
-    from organisations.models import SECTOR_FOR_TYPE
-
-    if organisation and organisation.organisation_type in SECTOR_FOR_TYPE:
-        return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
-    return brand_for_sector(sector)
-
-
-def brand_for_organisation(organisation, sector):
     from organisations.models import OrganisationType
 
     if organisation and organisation.organisation_type in {
@@ -94,12 +83,12 @@ def portal_url_for_organisation(organisation, sector):
     from organisations.models import OrganisationType
 
     operator_urls = {
-        OrganisationType.EXPORTER: settings.EXPORT_PORTAL_URL,
-        OrganisationType.PROCESSING_COMPANY: settings.PROCESSING_PORTAL_URL,
-        OrganisationType.WAREHOUSE_OPERATOR: settings.WAREHOUSING_PORTAL_URL,
+        OrganisationType.EXPORTER: getattr(settings, "EXPORT_PORTAL_URL", ""),
+        OrganisationType.PROCESSING_COMPANY: getattr(settings, "PROCESSING_PORTAL_URL", ""),
+        OrganisationType.WAREHOUSE_OPERATOR: getattr(settings, "WAREHOUSING_PORTAL_URL", ""),
     }
     if organisation and organisation.organisation_type in operator_urls:
-        return operator_urls[organisation.organisation_type]
+        return operator_urls[organisation.organisation_type] or sector_portal_url(sector)
     return sector_portal_url(sector)
 
 
