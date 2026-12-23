@@ -43,11 +43,14 @@ if DEPLOYED:
         )
 
 SECRET_KEY = config("SECRET_KEY", default="unsafe-development-key-change-this-before-any-real-deployment-2026")
+# Empty until a payment provider or trusted relay is configured. The receive
+# endpoint refuses all events without this independent shared secret.
+MARKETPLACE_PAYMENT_WEBHOOK_SECRET = config("MARKETPLACE_PAYMENT_WEBHOOK_SECRET", default="").strip()
 DEBUG = str(config("DEBUG", default="false")).strip().lower() in {"1", "true", "yes", "on", "debug", "development"}
 if DEBUG and DEPLOYED:
     raise ImproperlyConfigured(f"DEBUG must be off when ENVIRONMENT={ENVIRONMENT}.")
 ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="localhost,127.0.0.1, api.beldium.com, compliance.beldium.com, miners.beldium.com, logistics.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
-CSRF_TRUSTED_ORIGINS = config("CSRF_TRUSTED_ORIGINS", default="https://qualitycontrol.beldium.com,https://qac.beldium.com,https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com,http://export.localhost:8080,http://processing.localhost:8080,http://warehousing.localhost:8080", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
+CSRF_TRUSTED_ORIGINS = config("CSRF_TRUSTED_ORIGINS", default="https://qualitycontrol.beldium.com,https://qac.beldium.com,https://finance.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
 # The ECS Express Mode service URL (e.g. "xxxx.ecs.us-east-1.on.aws") is only
 # known once the service exists, so it is added separately from ALLOWED_HOSTS
 # and can be set after the first deploy. Optional: api.beldium.com works
@@ -61,7 +64,7 @@ if ECS_SERVICE_HOST:
 RENDER_EXTERNAL_HOSTNAME = config("RENDER_EXTERNAL_HOSTNAME", default="")
 if RENDER_EXTERNAL_HOSTNAME:
     ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
-CORS_ALLOWED_ORIGINS = config("CORS_ALLOWED_ORIGINS", default="http://localhost:8080,http://localhost:3000,http://localhost:5173,http://localhost:5175,https://api.beldium.com,https://compliance.beldium.com,https://miners.beldium.com,https://logistics.beldium.com,https://qualitycontrol.beldium.com,https://qac.beldium.com,http://qualitycontrol.localhost:8080,https://export.beldium.com,http://export.localhost:8080,https://processing.beldium.com,http://processing.localhost:8080,https://warehousing.beldium.com,https://warehouse.beldium.com,http://warehousing.localhost:8080", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
+CORS_ALLOWED_ORIGINS = config("CORS_ALLOWED_ORIGINS", default="http://localhost:8080,http://localhost:3000,http://localhost:5173,http://localhost:5175,https://api.beldium.com,https://compliance.beldium.com,https://miners.beldium.com,https://logistics.beldium.com,https://qualitycontrol.beldium.com,https://qac.beldium.com,http://qualitycontrol.localhost:8080,https://finance.beldium.com,http://finance.localhost:8080", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
 CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 
 # Which frontend origin maps to which account portal (accounts.models.User.Portal).
@@ -71,7 +74,7 @@ CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 # See accounts/portal.py:portal_for_origin.
 COMPLIANCE_PORTAL_ORIGINS = config(
     "COMPLIANCE_PORTAL_ORIGINS",
-    default="https://compliance.beldium.com,https://qualitycontrol.beldium.com,https://qac.beldium.com,https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com,http://export.localhost:8080,http://processing.localhost:8080,http://warehousing.localhost:8080,http://localhost:8080,http://qualitycontrol.localhost:8080,http://localhost:3000,http://localhost:5173",
+    default="https://compliance.beldium.com,https://qualitycontrol.beldium.com,https://qac.beldium.com,https://finance.beldium.com,http://finance.localhost:8080,http://localhost:8080,http://qualitycontrol.localhost:8080,http://localhost:3000,http://localhost:5173",
     cast=lambda value: [x.strip() for x in value.split(",") if x.strip()],
 )
 SECTOR_OPERATOR_ORIGINS = (
@@ -103,15 +106,20 @@ LOGISTICS_PORTAL_ORIGINS = config(
 # drivers, so the options screen links out to them.
 MINER_PORTAL_URL = config("MINER_PORTAL_URL", default=MINER_PORTAL_ORIGINS[0] if MINER_PORTAL_ORIGINS else "")
 LOGISTICS_PORTAL_URL = config("LOGISTICS_PORTAL_URL", default=LOGISTICS_PORTAL_ORIGINS[0] if LOGISTICS_PORTAL_ORIGINS else "")
+LOGISTICS_DATA_DECLARATION_REQUIRED = config("LOGISTICS_DATA_DECLARATION_REQUIRED", default=True, cast=bool)
+LOGISTICS_DATA_SHARING_CONSENT_REQUIRED = config("LOGISTICS_DATA_SHARING_CONSENT_REQUIRED", default=True, cast=bool)
+LOGISTICS_DRIVER_TRACKING_NOTICE_REQUIRED = config("LOGISTICS_DRIVER_TRACKING_NOTICE_REQUIRED", default=True, cast=bool)
+LOGISTICS_DATA_CONTACT_REQUIRED = config("LOGISTICS_DATA_CONTACT_REQUIRED", default=False, cast=bool)
+LOGISTICS_NDPC_STATUS_REQUIRED = config("LOGISTICS_NDPC_STATUS_REQUIRED", default=False, cast=bool)
+LOGISTICS_DATA_EVIDENCE_REQUIRED = config("LOGISTICS_DATA_EVIDENCE_REQUIRED", default=False, cast=bool)
+LOGISTICS_PLATFORM_INTEGRATION_REQUIRED = config("LOGISTICS_PLATFORM_INTEGRATION_REQUIRED", default=False, cast=bool)
 # The Quality & Control site. Invitation links to a Q&C organisation open here,
 # because the sign-up screen takes its sector from the site's host name.
 QUALITY_PORTAL_URL = config(
     "QUALITY_PORTAL_URL",
     default="https://qualitycontrol.beldium.com" if DEPLOYED else "http://qualitycontrol.localhost:8080",
 )
-EXPORT_PORTAL_URL = config("EXPORT_PORTAL_URL", default="https://export.beldium.com" if DEPLOYED else "http://export.localhost:8080")
-PROCESSING_PORTAL_URL = config("PROCESSING_PORTAL_URL", default="https://processing.beldium.com" if DEPLOYED else "http://processing.localhost:8080")
-WAREHOUSING_PORTAL_URL = config("WAREHOUSING_PORTAL_URL", default="https://warehousing.beldium.com" if DEPLOYED else "http://warehousing.localhost:8080")
+FINANCE_PORTAL_URL = config("FINANCE_PORTAL_URL", default="https://finance.beldium.com" if DEPLOYED else "http://finance.localhost:8080")
 
 if DEPLOYED:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")

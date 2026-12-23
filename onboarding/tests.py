@@ -57,6 +57,26 @@ class OnboardingTestCase(APITestCase):
 class OptionsTests(OnboardingTestCase):
     url = reverse("onboarding-options")
 
+    def test_finance_options_offer_institution_partner_and_regulator(self):
+        response = self.client.get(self.url, {"sector": "finance"})
+        self.assertEqual(response.status_code, 200)
+        dashboards = {row["key"]: row for row in response.data["dashboards"]}
+        self.assertEqual(set(dashboards), {"applicant", "partner"})
+        self.assertEqual([row["key"] for row in dashboards["applicant"]["options"]], ["register"])
+        self.assertEqual(dashboards["applicant"]["options"][0]["role"], "participant")
+        self.assertEqual([row["key"] for row in dashboards["partner"]["options"]], ["register", "regulatory"])
+
+    def test_finance_regulator_grants_are_read_only(self):
+        regulator = Organisation.objects.create(name="Finance Authority", organisation_type="regulator", verification_status="verified")
+        SectorAccessGrant.objects.create(organisation=regulator, sector="finance", is_active=True)
+        user = make_user("finance.regulator@example.test")
+        OrganisationMembership.objects.create(organisation=regulator, user=user, role="member")
+        self.client.force_authenticate(user)
+        response = self.client.get(reverse("onboarding-me"), {"sector": "finance"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("dashboard.read_only", response.data["rights"])
+        self.assertNotIn("drafts.edit", response.data["rights"])
+
     def test_anyone_can_read_the_options(self):
         response = self.client.get(self.url, {"sector": "processing"})
         self.assertEqual(response.status_code, 200)

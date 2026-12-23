@@ -1,8 +1,11 @@
 import csv
+import hashlib
+import hmac
 import io
 from datetime import timedelta
 from pathlib import Path
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse, HttpResponse
@@ -14,7 +17,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.generics import get_object_or_404
 from rest_framework.parsers import MultiPartParser
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 
 from common.exceptions import ConflictError
@@ -280,7 +283,7 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Crea
         payload = s.FulfillOrderSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
         order.status = m.OrderStatus.SHIPPED
-        order.shipping_reference = payload.validated_data["shipping_reference"]
+        order.shipping_reference = m.shipping_reference()
         order.fulfilled_at = timezone.now()
         order.save(update_fields=["status", "shipping_reference", "fulfilled_at", "updated_at"])
         services.audit(request, "order_fulfilled", seller=order.seller, product=order.product, order=order)
@@ -291,21 +294,49 @@ class PaymentWebhookViewSet(AtomicViewSet):
     serializer_class = s.PaymentWebhookSerializer
 
     @extend_schema(request=s.PaymentWebhookSerializer, responses=s.SummarySerializer)
-    @action(detail=False, methods=["post"], permission_classes=[IsAuthenticated])
+    @action(detail=False, methods=["post"], permission_classes=[AllowAny])
     def receive(self, request):
+        secret = settings.MARKETPLACE_PAYMENT_WEBHOOK_SECRET
+        if not secret:
+            return Response({"detail": "Payment webhook is not configured."}, status=503)
+        signature = request.headers.get("X-Beldium-Signature", "")
+        expected = "sha256=" + hmac.new(
+            secret.encode("utf-8"), request._request.body, hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            raise PermissionDenied("Invalid payment webhook signature.")
         payload = self.get_serializer(data=request.data)
         payload.is_valid(raise_exception=True)
         data = payload.validated_data
+        order = get_object_or_404(m.MarketplaceOrder.objects.select_for_update(), payment_reference=data["payment_reference"])
+        if data["amount"] != order.quantity * order.unit_price:
+            raise ConflictError("Payment amount does not match the order.", code="payment_amount_mismatch")
+        if data["currency"] != order.currency:
+            raise ConflictError("Payment currency does not match the order.", code="payment_currency_mismatch")
+        previous = m.PaymentWebhookEvent.objects.filter(provider=data["provider"], event_id=data["event_id"]).first()
+        if previous:
+            snapshot = previous.payload or {}
+            if snapshot.get("_payment_reference") and snapshot["_payment_reference"] != data["payment_reference"]:
+                raise ConflictError("Webhook event ID belongs to another order.", code="webhook_event_conflict")
+            return Response({"processed": False, "order": str(order.pk), "payment_status": order.payment_status})
+        allowed = {
+            m.PaymentStatus.PAID: order.status == m.OrderStatus.PENDING_PAYMENT and order.payment_status in {m.PaymentStatus.PENDING, m.PaymentStatus.FAILED},
+            m.PaymentStatus.FAILED: order.status == m.OrderStatus.PENDING_PAYMENT and order.payment_status == m.PaymentStatus.PENDING,
+            m.PaymentStatus.REFUNDED: order.status == m.OrderStatus.PAID and order.payment_status == m.PaymentStatus.PAID,
+        }
+        if not allowed[data["status"]]:
+            raise ConflictError("Payment status change is not allowed for this order.", code="invalid_payment_transition")
         event, created = m.PaymentWebhookEvent.objects.get_or_create(
             provider=data["provider"],
             event_id=data["event_id"],
-            defaults={"event_type": data["event_type"], "payload": data.get("payload", {})},
+            defaults={"event_type": data["event_type"], "payload": {**data.get("payload", {}), "_payment_reference": data["payment_reference"]}},
         )
-        order = get_object_or_404(m.MarketplaceOrder, payment_reference=data["payment_reference"])
         if created:
             order.payment_status = data["status"]
             if data["status"] == m.PaymentStatus.PAID:
                 order.status = m.OrderStatus.PAID
+            elif data["status"] == m.PaymentStatus.REFUNDED:
+                order.status = m.OrderStatus.CANCELLED
             order.save(update_fields=["payment_status", "status", "updated_at"])
             event.processed_at = timezone.now()
             event.save(update_fields=["processed_at"])

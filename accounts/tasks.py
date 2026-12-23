@@ -8,7 +8,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 
-from accounts.branding import brand_for_organisation, brand_for_sector, brand_for_user, portal_url_for_organisation, sector_portal_url, sender_for
+from accounts.branding import brand_for_organisation, brand_for_sector, brand_for_user, onboarding_link, sector_portal_url, sender_for
 from accounts.models import User
 
 logger = logging.getLogger(__name__)
@@ -77,7 +77,7 @@ def send_email_verification(self, user_id, code):
     }
     _send_template(
         recipient=user.email,
-        subject="Verify your Beldium account",
+        subject=f"Verify your {context['brand']} account",
         template="accounts/email_verification.html",
         context=context,
     )
@@ -93,7 +93,7 @@ def send_password_reset_email(user_id, code):
         return
     _send_template(
         recipient=user.email,
-        subject="Reset your Beldium password",
+        subject=f"Reset your {brand_for_user(user)} password",
         template="accounts/security_code.html",
         context={"first_name": user.first_name, "verification_code": code, "purpose": "reset your password", "expires_in_minutes": 10, "brand": brand_for_user(user)},
     )
@@ -108,7 +108,7 @@ def send_email_change_email(user_id, new_email, code):
         return
     _send_template(
         recipient=new_email,
-        subject="Confirm your new Beldium email",
+        subject=f"Confirm your new {brand_for_user(user)} email",
         template="accounts/security_code.html",
         context={"first_name": user.first_name, "verification_code": code, "purpose": "confirm your new email address", "expires_in_minutes": 10, "brand": brand_for_user(user)},
     )
@@ -126,7 +126,7 @@ def send_welcome_email(user_id):
         recipient=user.email,
         subject=f"Welcome to {brand}",
         template="accounts/welcome.html",
-        context={"first_name": user.first_name, "frontend_url": settings.FRONTEND_URL, "brand": brand},
+        context={"first_name": user.first_name, "onboarding_url": onboarding_link(user), "brand": brand},
     )
 
 
@@ -136,9 +136,9 @@ def send_welcome_email(user_id):
 def send_organisation_invitation_email(email_address, organisation_name, inviter_name, role, token, sector="", organisation_id=None):
     """``sector`` is the organisation's own, resolved from its stored records by the caller."""
     from organisations.models import Organisation
-
     organisation = Organisation.objects.filter(pk=organisation_id).first() if organisation_id else None
     brand = brand_for_organisation(organisation, sector)
+    accept_url = (f"{settings.LOGISTICS_PORTAL_URL.rstrip('/')}/invitation?token={token}" if sector == "logistics" and organisation and organisation.organisation_type == "logistics_company" else f"{sector_portal_url(sector).rstrip('/')}/onboarding?invitation={token}")
     _send_template(
         recipient=email_address,
         subject=f"Join {organisation_name} on {brand}",
@@ -148,7 +148,7 @@ def send_organisation_invitation_email(email_address, organisation_name, inviter
             "inviter_name": inviter_name,
             "role": role,
             "brand": brand,
-            "accept_url": f"{portal_url_for_organisation(organisation, sector).rstrip('/')}/onboarding?invitation={token}",
+            "accept_url": accept_url,
         },
     )
 
@@ -175,13 +175,18 @@ def _frontend_link(path):
     return f"{settings.FRONTEND_URL.rstrip('/')}{path}"
 
 
-def _organisation_email_context(organisation_id):
+def _join_context(organisation_id):
     from organisations.models import Organisation
     from organisations.rights import organisation_sector
 
     organisation = Organisation.objects.filter(pk=organisation_id).first() if organisation_id else None
     sector = organisation_sector(organisation) if organisation else ""
-    return brand_for_organisation(organisation, sector), portal_url_for_organisation(organisation, sector).rstrip("/")
+    brand = brand_for_organisation(organisation, sector)
+    if organisation and organisation.organisation_type == "logistics_company":
+        return brand, settings.LOGISTICS_PORTAL_URL.rstrip('/'), ("/portal/team", "/portal", "/auth")
+    if organisation and organisation.organisation_type == "mining_company":
+        return brand, settings.MINER_PORTAL_URL.rstrip('/'), ("/portal/team", "/join", "/auth")
+    return brand, sector_portal_url(sector).rstrip('/'), ("/onboarding/admin", "/onboarding/join", "/signin")
 
 
 @shared_task(
@@ -189,7 +194,7 @@ def _organisation_email_context(organisation_id):
 )
 def send_join_request_received_email(email_address, organisation_name, requester_name, requester_email, role, organisation_id=None):
     """Tells an owner or administrator that someone asked to join."""
-    brand, base_url = _organisation_email_context(organisation_id)
+    brand, base, paths = _join_context(organisation_id)
     _send_template(
         recipient=email_address,
         subject=f"{requester_name} asked to join {organisation_name} on {brand}",
@@ -200,7 +205,7 @@ def send_join_request_received_email(email_address, organisation_name, requester
             "requester_email": requester_email,
             "role": role,
             "brand": brand,
-            "review_url": base_url + "/onboarding/admin",
+            "review_url": base + paths[0],
         },
     )
 
@@ -210,7 +215,7 @@ def send_join_request_received_email(email_address, organisation_name, requester
 )
 def send_join_request_submitted_email(email_address, first_name, organisation_name, role, organisation_id=None):
     """Confirms to the requester that their request reached the organisation."""
-    brand, base_url = _organisation_email_context(organisation_id)
+    brand, base, paths = _join_context(organisation_id)
     _send_template(
         recipient=email_address,
         subject=f"Your request to join {organisation_name} was sent",
@@ -220,7 +225,7 @@ def send_join_request_submitted_email(email_address, first_name, organisation_na
             "organisation_name": organisation_name,
             "role": role,
             "brand": brand,
-            "status_url": base_url + "/onboarding/join",
+            "status_url": base + paths[1],
         },
     )
 
@@ -230,7 +235,7 @@ def send_join_request_submitted_email(email_address, first_name, organisation_na
 )
 def send_join_request_decided_email(email_address, first_name, organisation_name, approved, role, notes, organisation_id=None):
     """Tells the requester whether an administrator accepted or declined them."""
-    brand, base_url = _organisation_email_context(organisation_id)
+    brand, base, paths = _join_context(organisation_id)
     _send_template(
         recipient=email_address,
         subject=(
@@ -246,7 +251,7 @@ def send_join_request_decided_email(email_address, first_name, organisation_name
             "role": role,
             "notes": notes,
             "brand": brand,
-            "signin_url": base_url + "/signin",
+            "signin_url": base + paths[2],
         },
     )
 

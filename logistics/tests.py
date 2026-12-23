@@ -144,12 +144,41 @@ class LogisticsTestCase(APITestCase):
             reviewed_by=self.reviewer,
             reviewed_at=timezone.now(),
         )
+        DomainReview.objects.filter(application=application, key=Domain.DATA).update(
+            data={"data_protection_declaration": True, "data_sharing_consent": True, "active_tracking": "no"}
+        )
         for key in application.sections.filter(applicable=True).values_list("key", flat=True):
             self.add_document(application, key)
         # Completion is measured against the checklist, not one file per domain.
         for document_type in LOGISTICS_REQUIRED_DOCUMENT_TYPES:
             self.add_document(application, LOGISTICS_DOCUMENT_DOMAINS[document_type], document_type=document_type)
         return application
+
+
+class LogisticsDataPlatformTests(LogisticsTestCase):
+    def test_data_domain_requires_declarations_before_pass(self):
+        application = self.make_application(status="under_review", reviewer=self.reviewer)
+        section = application.sections.get(key=Domain.DATA)
+        section.data = {"active_tracking": "yes"}
+        section.save(update_fields=["data"])
+        self.assertEqual(set(services.pass_blockers(application, section)), {
+            "data_protection_declaration", "data_sharing_consent", "driver_tracking_notice",
+        })
+        self.client.force_authenticate(self.reviewer)
+        response = self.client.post(reverse("logistics-application-review-section", args=[application.pk, "data"]),
+                                    {"status": "passed", "score": 90, "notes": "Reviewed"}, format="json")
+        self.assertEqual(response.status_code, 409)
+
+    def test_data_domain_accepts_valid_answers_and_rejects_bad_types(self):
+        application = self.make_application()
+        self.client.force_authenticate(self.owner)
+        url = reverse("logistics-application-section", args=[application.pk, "data"])
+        bad = self.client.patch(url, {"data": {"data_sharing_consent": "yes"}}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        good = self.client.patch(url, {"data": {"data_protection_declaration": True,
+                                                "data_sharing_consent": True, "active_tracking": "no"}}, format="json")
+        self.assertEqual(good.status_code, 200)
+        self.assertEqual(good.data["pass_blockers"], [])
 
 
 class LogisticsAudienceTests(LogisticsTestCase):
@@ -1332,7 +1361,7 @@ class LogisticsChecklistTests(LogisticsTestCase):
         self.client.force_authenticate(self.owner)
         response = self.client.get(self.url(application))
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.data), 15)
+        self.assertEqual(len(response.data), 16)
         required = {row["document_type"] for row in response.data if row["required"]}
         self.assertEqual(required, LOGISTICS_REQUIRED_DOCUMENT_TYPES)
         self.assertTrue(all(row["status"] == "not_submitted" and not row["satisfied"] for row in response.data))

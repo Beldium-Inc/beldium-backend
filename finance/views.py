@@ -6,11 +6,12 @@ from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.exceptions import PermissionDenied
 
 from finance.models import Invoice, InvoiceStatus, Payment
-from finance.permissions import IsFinanceParticipant, party_organisation_ids
+from finance.permissions import IsFinanceParticipant, can_write_for_seller, party_organisation_ids
 from finance.serializers import InvoiceSerializer, PaymentSerializer
-from organisations.access import is_operator as _is_operator, is_regulator as _is_regulator
+from organisations.access import is_regulator as _is_regulator
 
 
 class InvoiceViewSet(viewsets.ModelViewSet):
@@ -20,12 +21,15 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         qs = Invoice.objects.select_related("seller_organisation", "buyer_organisation").prefetch_related("payments")
-        if _is_operator(user) or _is_regulator(user):
+        if user.is_staff or user.is_superuser or _is_regulator(user):
             return qs
         org_ids = party_organisation_ids(user)
         return qs.filter(models_q(org_ids))
 
     def perform_create(self, serializer):
+        seller_id = serializer.validated_data["seller_organisation"].id
+        if not can_write_for_seller(self.request.user, seller_id):
+            raise PermissionDenied("Only seller finance administrators or Beldium staff may issue invoices.")
         serializer.save(created_by=self.request.user, status=InvoiceStatus.ISSUED, issued_at=timezone.now())
 
     @action(detail=False, methods=["get"], url_path="outstanding")
@@ -62,12 +66,15 @@ class PaymentViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         qs = Payment.objects.select_related("invoice")
-        if _is_operator(user) or _is_regulator(user):
+        if user.is_staff or user.is_superuser or _is_regulator(user):
             return qs
         org_ids = party_organisation_ids(user)
         return qs.filter(models_q(org_ids, prefix="invoice__"))
 
     def perform_create(self, serializer):
+        invoice = serializer.validated_data["invoice"]
+        if not can_write_for_seller(self.request.user, invoice.seller_organisation_id):
+            raise PermissionDenied("Only seller finance administrators or Beldium staff may record payments.")
         serializer.save(recorded_by=self.request.user, status="cleared", received_at=timezone.now())
 
 
