@@ -73,7 +73,7 @@ def brand_for_organisation(organisation, sector):
 
     if organisation and organisation.organisation_type in {
         OrganisationType.EXPORTER, OrganisationType.PROCESSING_COMPANY,
-        OrganisationType.WAREHOUSE_OPERATOR,
+        OrganisationType.WAREHOUSE_OPERATOR, OrganisationType.LOGISTICS_COMPANY,
     }:
         return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
     return brand_for_sector(sector)

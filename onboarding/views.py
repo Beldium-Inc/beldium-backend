@@ -102,7 +102,13 @@ class OnboardingMeView(APIView):
         if sector not in SECTOR_SLUGS:
             raise ValidationError({"sector": [f"Choose one of: {', '.join(SECTOR_SLUGS)}."]})
         payload = rights.build_me(request.user, sector)
-        if payload["dashboard"] == "applicant":
+        # Operator dashboards are sector-specific only after the organisation
+        # has been verified. During review, keep the shared applicant view.
+        if (
+            payload["dashboard"] == "applicant"
+            and payload["membership_status"] == "active"
+            and payload.get("organisation", {}).get("verification_status") == "verified"
+        ):
             payload["dashboard"] = {"export": "exporter", "processing": "processor", "warehousing": "operator"}.get(sector, "applicant")
         return Response(payload)
 
