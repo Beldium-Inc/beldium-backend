@@ -1,0 +1,87 @@
+"""The three operator sites use the shared account API and sector registers."""
+import json
+
+from django.conf import settings
+from django.core.cache import cache
+from django.test import override_settings
+from django.urls import reverse
+from django.utils import timezone
+from rest_framework.test import APITestCase
+
+from accounts.models import User
+from accounts.portal import portal_for_origin
+from onboarding.models import ParticipantApplication
+from organisations.models import Organisation, OrganisationMembership, OrganisationType
+
+
+SITES = {
+    "export": ("https://export.beldium.com", OrganisationType.EXPORTER, "exporter", "export-me"),
+    "processing": ("https://processing.beldium.com", OrganisationType.PROCESSING_COMPANY, "processor", "processing-capabilities"),
+    "warehousing": ("https://warehousing.beldium.com", OrganisationType.WAREHOUSE_OPERATOR, "operator", "warehousing-me"),
+}
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class SectorPortalTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_new_origins_register_and_sign_in(self):
+        for sector, (origin, _, _, _) in SITES.items():
+            with self.subTest(sector=sector):
+                self.assertEqual(portal_for_origin(origin), sector)
+                self.assertIn(origin, settings.CORS_ALLOWED_ORIGINS)
+                self.assertIn(origin, settings.CSRF_TRUSTED_ORIGINS)
+                with (settings.BASE_DIR / "deploy/s3/cors-production.json").open() as cors_file:
+                    bucket_origins = json.load(cors_file)["CORSRules"][0]["AllowedOrigins"]
+                self.assertIn(origin, bucket_origins)
+                email = f"{sector}@example.test"
+                response = self.client.post(reverse("register"), {
+                    "email": email, "password": "SafePassword-2026!", "confirm_password": "SafePassword-2026!",
+                    "agreed_terms": True,
+                }, HTTP_ORIGIN=origin)
+                self.assertEqual(response.status_code, 201, response.data)
+                user = User.objects.get(email=email)
+                self.assertEqual(user.portal, sector)
+                user.email_verified_at = timezone.now()
+                user.save(update_fields=["email_verified_at"])
+                response = self.client.post(reverse("token"), {"email": email, "password": "SafePassword-2026!"}, HTTP_ORIGIN=origin)
+                self.assertEqual(response.status_code, 200, response.data)
+                wrong_origin = SITES["processing" if sector == "export" else "export"][0]
+                response = self.client.post(reverse("token"), {"email": email, "password": "SafePassword-2026!"}, HTTP_ORIGIN=wrong_origin)
+                self.assertEqual(response.status_code, 403, response.data)
+
+    def test_operator_site_options_and_compliance_side_are_separate(self):
+        for sector, (origin, _, _, _) in SITES.items():
+            options = self.client.get(reverse("onboarding-options"), {"sector": sector}, HTTP_ORIGIN=origin)
+            self.assertEqual(options.status_code, 200)
+            self.assertEqual([dashboard["key"] for dashboard in options.data["dashboards"]], ["applicant"])
+            self.assertEqual([option["key"] for option in options.data["dashboards"][0]["options"]], ["register", "join"])
+            partner = self.client.get(reverse("onboarding-options"), {"sector": sector}, HTTP_ORIGIN="https://compliance.beldium.com")
+            self.assertEqual([dashboard["key"] for dashboard in partner.data["dashboards"]], ["partner"])
+
+    def test_approval_links_existing_participant_to_sector_register(self):
+        staff = User.objects.create_user("staff@example.test", "SafePassword-2026!", is_staff=True)
+        for sector, (_, organisation_type, seat, me_url) in SITES.items():
+            owner = User.objects.create_user(f"owner-{sector}@example.test", "SafePassword-2026!")
+            member = User.objects.create_user(f"member-{sector}@example.test", "SafePassword-2026!")
+            organisation = Organisation.objects.create(name=f"{sector} company", organisation_type=organisation_type,
+                                                       verification_status="under_review", email=f"{sector}@example.test")
+            OrganisationMembership.objects.create(organisation=organisation, user=owner, role="owner")
+            OrganisationMembership.objects.create(organisation=organisation, user=member, role="member")
+            ParticipantApplication.objects.create(organisation=organisation, sector=sector, status="submitted", created_by=owner)
+            self.client.force_authenticate(staff)
+            decision = self.client.post(reverse("organisation-decide", args=[organisation.pk]), {"decision": "verified"})
+            self.assertEqual(decision.status_code, 200, decision.data)
+            self.client.force_authenticate(member)
+            identity = self.client.get(reverse("onboarding-me"), {"sector": sector})
+            self.assertEqual(identity.data["dashboard"], seat)
+            sector_me = self.client.get(reverse(me_url))
+            self.assertEqual(sector_me.status_code, 200, sector_me.data)
+            if sector == "processing":
+                self.assertEqual(sector_me.data["audience"], "processor")
+            else:
+                self.assertEqual(sector_me.data["audience"], seat)
+                key = "exporters" if sector == "export" else "warehouses"
+                self.assertEqual(len(sector_me.data[key]), 1)
+                self.assertEqual(sector_me.data[key][0]["name"], organisation.name)

@@ -36,6 +36,9 @@ class User(AbstractBaseUser, PermissionsMixin):
         COMPLIANCE = "compliance", "Compliance"
         MINER = "miner", "Miner Hub"
         LOGISTICS = "logistics", "Logistics Operator"
+        EXPORT = "export", "Export Hub"
+        PROCESSING = "processing", "Processing"
+        WAREHOUSING = "warehousing", "Warehousing"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     email = models.EmailField(unique=True, db_index=True)

@@ -8,7 +8,10 @@ from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 
-from accounts.branding import brand_for_organisation, brand_for_sector, brand_for_user, onboarding_link, sector_portal_url, sender_for
+from accounts.branding import (
+    brand_for_organisation, brand_for_sector, brand_for_user, onboarding_link,
+    portal_url_for_organisation, sector_portal_url, sender_for,
+)
 from accounts.models import User
 
 logger = logging.getLogger(__name__)
@@ -138,7 +141,7 @@ def send_organisation_invitation_email(email_address, organisation_name, inviter
     from organisations.models import Organisation
     organisation = Organisation.objects.filter(pk=organisation_id).first() if organisation_id else None
     brand = brand_for_organisation(organisation, sector)
-    accept_url = (f"{settings.LOGISTICS_PORTAL_URL.rstrip('/')}/invitation?token={token}" if sector == "logistics" and organisation and organisation.organisation_type == "logistics_company" else f"{sector_portal_url(sector).rstrip('/')}/onboarding?invitation={token}")
+    accept_url = (f"{settings.LOGISTICS_PORTAL_URL.rstrip('/')}/invitation?token={token}" if sector == "logistics" and organisation and organisation.organisation_type == "logistics_company" else f"{portal_url_for_organisation(organisation, sector).rstrip('/')}/onboarding?invitation={token}")
     _send_template(
         recipient=email_address,
         subject=f"Join {organisation_name} on {brand}",

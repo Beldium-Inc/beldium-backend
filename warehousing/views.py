@@ -566,7 +566,9 @@ class SummaryViewSet(AtomicViewSet):
     @action(detail=False, methods=["get"])
     def me(self, request):
         warehouses = m.WarehouseOperator.objects.filter(pk__in=warehouse_ids(request.user)).select_related("organisation")
-        return Response({**build_me(request.user, "warehousing"), "is_staff": request.user.is_staff, "warehouses": [
+        identity = build_me(request.user, "warehousing")
+        identity["audience"] = {"applicant": "operator", "partner": "partner", "operator": "partner", "regulator": "regulator"}.get(identity["dashboard"])
+        return Response({**identity, "is_staff": request.user.is_staff, "warehouses": [
             {"id": warehouse.pk, "name": warehouse.organisation.name, "can_edit": can_edit(request.user, warehouse), "can_review": can_review(request.user, warehouse), "can_read": True}
             for warehouse in warehouses
         ]})

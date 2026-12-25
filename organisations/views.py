@@ -361,6 +361,7 @@ class OrganisationViewSet(viewsets.ModelViewSet):
         return Response(self.get_serializer(organisation).data)
 
     @action(detail=True, methods=["post"], permission_classes=[IsAdminUser])
+    @transaction.atomic
     def decide(self, request, pk=None):
         organisation = self.get_object()
         if hasattr(organisation, "compliance_application"):
@@ -375,6 +376,10 @@ class OrganisationViewSet(viewsets.ModelViewSet):
         organisation.verified_at = timezone.now() if decision == "verified" else None
         organisation.rejection_reason = serializer.validated_data.get("reason", "")
         organisation.save(update_fields=["verification_status", "verified_by", "verified_at", "rejection_reason", "updated_at"])
+        if decision == "verified":
+            from onboarding.services import ensure_sector_profile
+
+            ensure_sector_profile(organisation)
         record_event(request, f"organisation.{decision}", organisation=organisation)
         return Response(self.get_serializer(organisation).data)
 

@@ -298,12 +298,15 @@ DATABASE_URL=postgres://beldium:<DB_PASSWORD>@<DB_HOST>:5432/beldium
 REDIS_URL=rediss://<CACHE_HOST>:6379/0?ssl_cert_reqs=required
 ALLOWED_HOSTS=api.beldium.com
 ECS_SERVICE_HOST=pending.invalid
-CSRF_TRUSTED_ORIGINS=https://api.beldium.com
-CORS_ALLOWED_ORIGINS=https://compliance.beldium.com,https://miners.beldium.com,https://logistics.beldium.com
-COMPLIANCE_PORTAL_ORIGINS=https://compliance.beldium.com
+CSRF_TRUSTED_ORIGINS=https://api.beldium.com,https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com
+CORS_ALLOWED_ORIGINS=https://compliance.beldium.com,https://miners.beldium.com,https://logistics.beldium.com,https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com
+COMPLIANCE_PORTAL_ORIGINS=https://compliance.beldium.com,https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com
 MINER_PORTAL_ORIGINS=https://miners.beldium.com
 LOGISTICS_PORTAL_ORIGINS=https://logistics.beldium.com
 FRONTEND_URL=https://compliance.beldium.com
+EXPORT_PORTAL_URL=https://export.beldium.com
+PROCESSING_PORTAL_URL=https://processing.beldium.com
+WAREHOUSING_PORTAL_URL=https://warehousing.beldium.com
 DEFAULT_FROM_EMAIL=noreply@beldium.com
 EMAIL_HOST_PASSWORD=<Resend API key>
 # Optional: inbox told about each careers-hub submission (default support@beldium.com)

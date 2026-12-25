@@ -75,6 +75,45 @@ def register_participant(request, *, sector, name, registration_number="", parti
     return application
 
 
+def ensure_sector_profile(organisation):
+    """Create the sector register record after a participant is verified."""
+    application = ParticipantApplication.objects.filter(
+        organisation=organisation, status=ParticipantApplication.Status.SUBMITTED,
+    ).select_related("created_by").first()
+    if application is None:
+        return None
+    representative = application.representative or {}
+    contact = {
+        "contact_name": representative.get("fullName") or getattr(application.created_by, "full_name", "") or "",
+        "contact_email": representative.get("email") or organisation.email or getattr(application.created_by, "email", ""),
+        "contact_phone": representative.get("phone") or organisation.phone_number or "",
+    }
+    if application.sector == "export":
+        from export.models import Exporter
+
+        profile, _ = Exporter.objects.get_or_create(organisation=organisation, defaults=contact)
+        return profile
+    if application.sector == "warehousing":
+        from warehousing.models import WarehouseOperator
+
+        profile, _ = WarehouseOperator.objects.get_or_create(organisation=organisation, defaults=contact)
+        return profile
+    if application.sector == "processing":
+        from processing.models import ProcessingType, Processor
+
+        declared = (application.operations or {}).get("processingTypes") or []
+        processing_type = next((value for value in declared if value in ProcessingType.values), "") if isinstance(declared, list) else ""
+        profile = Processor.objects.filter(organisation=organisation).first()
+        if profile is not None:
+            return profile
+        return Processor.objects.create(
+            organisation=organisation, name=organisation.name,
+            rc_number=organisation.registration_number, tin=organisation.tax_identifier,
+            state=organisation.state, processing_type=processing_type,
+        )
+    return None
+
+
 # The answers in the company section that the organisation's own profile
 # keeps too.
 COMPANY_PROFILE_FIELDS = {

@@ -82,7 +82,22 @@ class WarehousingAccessGrant(TimeStampedModel):
 class Facility(TimeStampedModel):
     warehouse = models.ForeignKey(WarehouseOperator, on_delete=models.CASCADE, related_name="facilities")
     name = models.CharField(max_length=200)
-    facility_type = models.CharField(max_length=80, choices=[("ambient", "Ambient"), ("cold_chain", "Cold chain"), ("bonded", "Bonded"), ("hazmat", "Hazardous materials"), ("yard", "Open yard")])
+    facility_type = models.CharField(max_length=80, choices=[
+        ("covered_warehouse", "Covered warehouse"),
+        ("open_mineral_yard", "Open mineral yard"),
+        ("bonded_warehouse", "Bonded warehouse"),
+        ("container_terminal", "Container terminal"),
+        ("processing_linked_storage", "Processing-linked storage"),
+        ("ambient", "Ambient (legacy)"),
+        ("cold_chain", "Cold chain (legacy)"),
+        ("bonded", "Bonded (legacy)"),
+        ("hazmat", "Hazardous materials (legacy)"),
+        ("yard", "Open yard (legacy)"),
+    ])
+    storage_condition = models.CharField(max_length=20, choices=[
+        ("ambient", "Ambient"), ("cold_chain", "Cold chain"),
+        ("hazmat", "Hazardous materials"),
+    ], blank=True, default="")
     address = models.TextField()
     state = models.CharField(max_length=100)
     country = models.CharField(max_length=100, default="Nigeria")
