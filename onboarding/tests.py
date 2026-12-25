@@ -456,7 +456,7 @@ class MeTests(OnboardingTestCase):
         data = self.me(self.owner).data
         self.assertEqual(data["membership_status"], "active")
         self.assertEqual(data["membership_role"], "owner")
-        self.assertEqual(data["dashboard"], "processor")
+        self.assertEqual(data["dashboard"], "applicant")
         self.assertEqual(data["rights"], rights.ADMIN_RIGHTS)
         self.assertEqual(data["organisation"]["id"], str(self.org.id))
         self.assertEqual(data["user"]["email"], "owner@jos.test")
