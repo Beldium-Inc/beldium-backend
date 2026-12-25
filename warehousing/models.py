@@ -100,9 +100,12 @@ class Facility(TimeStampedModel):
     ], blank=True, default="")
     address = models.TextField()
     state = models.CharField(max_length=100)
+    lga = models.CharField(max_length=100, blank=True, default="")
     country = models.CharField(max_length=100, default="Nigeria")
     capacity = models.DecimalField(max_digits=15, decimal_places=2, validators=[MinValueValidator(0)])
     capacity_unit = models.CharField(max_length=20, choices=[("tonnes", "Tonnes"), ("sqm", "Square metres"), ("pallets", "Pallets")], default="tonnes")
+    minerals = models.JSONField(default=list, blank=True)
+    methods = models.JSONField(default=list, blank=True)
     fire_certificate_expires_on = models.DateField(null=True, blank=True)
     insurance_expires_on = models.DateField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
@@ -301,6 +304,7 @@ class WarehousingDocument(TimeStampedModel):
     domain = models.CharField(max_length=30, choices=Domain.choices)
     document_type = models.CharField(max_length=100)
     title = models.CharField(max_length=200)
+    facility = models.ForeignKey("warehousing.Facility", on_delete=models.PROTECT, null=True, blank=True, related_name="documents")
     issuer = models.CharField(max_length=200, blank=True)
     reference = models.CharField(max_length=200, blank=True)
     issued_on = models.DateField(null=True, blank=True)
@@ -319,8 +323,8 @@ class WarehousingDocument(TimeStampedModel):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=["application", "document_type", "version"], name="unique_warehousing_document_version"),
-            models.UniqueConstraint(fields=["application", "document_type"], condition=models.Q(is_current=True), name="unique_current_warehousing_document"),
+            models.UniqueConstraint(fields=["application", "document_type", "facility", "version"], name="unique_warehousing_document_version"),
+            models.UniqueConstraint(fields=["application", "document_type", "facility"], condition=models.Q(is_current=True), name="unique_current_warehousing_document"),
         ]
         ordering = ["-created_at"]
 

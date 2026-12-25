@@ -12,8 +12,11 @@ from rest_framework.test import APITestCase
 
 from accounts.models import User
 from accounts.portal import portal_for_origin
-from onboarding.models import ParticipantApplication, ParticipantDocument
-from onboarding.operator_flow import COMMON, SECTOR_FIELDS, SECOND_EXPORT_DECLARATION, READINESS_COUNTS
+from onboarding.models import ParticipantApplication, ParticipantDocument, ParticipantEquipment
+from onboarding.operator_flow import (
+    COMMON, LIST_FIELDS, READINESS_CATEGORIES, SECTOR_FIELDS, SECOND_EXPORT_DECLARATION,
+    required_readiness_categories, required_readiness_entries,
+)
 from organisations.models import Organisation, OrganisationMembership, OrganisationType
 
 
@@ -62,6 +65,33 @@ class SectorPortalTests(APITestCase):
             self.assertEqual([option["key"] for option in options.data["dashboards"][0]["options"]], ["register", "join"])
             partner = self.client.get(reverse("onboarding-options"), {"sector": sector}, HTTP_ORIGIN="https://compliance.beldium.com")
             self.assertEqual([dashboard["key"] for dashboard in partner.data["dashboards"]], ["partner"])
+
+    def test_readiness_categories_are_served_by_the_api(self):
+        response = self.client.get(reverse("participant-application-readiness-categories"), {"sector": "processing"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["provisional"])
+        categories = response.data["categories"]
+        by_key = {category["key"]: category for category in categories}
+        self.assertIn("tailings_management", by_key)
+        self.assertEqual(by_key["tailings_management"]["methods"], ["beneficiation", "flotation", "concentration", "gravity_separation"])
+        self.assertEqual(by_key["facility_operating_authorisation"]["scope"], "facility")
+
+    def test_legacy_operator_draft_is_upgraded_in_place(self):
+        owner = User.objects.create_user("legacy-export@example.test", "SafePassword-2026!", portal="export")
+        organisation = Organisation.objects.create(name="Legacy Export Ltd", organisation_type=OrganisationType.EXPORTER)
+        OrganisationMembership.objects.create(organisation=organisation, user=owner, role="owner")
+        legacy = ParticipantApplication.objects.create(
+            organisation=organisation, sector="export", flow_version=1,
+            company={"legalName": "Legacy Export Ltd", "rcNumber": "RC-LEGACY"}, created_by=owner,
+        )
+        self.client.force_authenticate(owner)
+        response = self.client.post(reverse("participant-application-list"), {
+            "sector": "export", "name": "Legacy Export Ltd", "registration_number": "RC-LEGACY",
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["id"], str(legacy.pk))
+        self.assertEqual(response.data["flow_version"], 2)
+        self.assertEqual(response.data["steps"]["legacySections"]["company"]["rcNumber"], "RC-LEGACY")
 
     def test_approval_links_existing_participant_to_sector_register(self):
         staff = User.objects.create_user("staff@example.test", "SafePassword-2026!", is_staff=True)
@@ -131,8 +161,9 @@ class SectorPortalTests(APITestCase):
         }, format="json")
         self.assertEqual(created.status_code, 201, created.data)
         app_id = created.data["id"]
+        category = READINESS_CATEGORIES["export"][0][0]
         self.client.patch(reverse("participant-application-step", args=[app_id, 7]), {
-            "readiness": [{"category": "corporate_registration", "ready": True}],
+            "readiness": [{"category": category, "ready": True}],
         }, format="json")
         detail_url = reverse("participant-application-detail", args=[app_id])
         self.assertIn("steps.7.readiness.0.file", self.client.get(detail_url).data["missing"])
@@ -140,7 +171,7 @@ class SectorPortalTests(APITestCase):
         with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
             for version in (1, 2):
                 upload = SimpleUploadedFile(f"evidence-{version}.pdf", b"%PDF-1.4 test", content_type="application/pdf")
-                response = self.client.post(url, {"title": "corporate_registration", "file": upload}, format="multipart")
+                response = self.client.post(url, {"title": category, "file": upload}, format="multipart")
                 self.assertEqual(response.status_code, 201, response.data)
             documents = list(ParticipantDocument.objects.filter(application_id=app_id).order_by("version"))
             self.assertEqual([(doc.version, doc.is_current) for doc in documents], [(1, False), (2, True)])
@@ -176,16 +207,45 @@ class SectorPortalTests(APITestCase):
                     fields = COMMON.get(number, ()) + SECTOR_FIELDS[sector].get(number, ())
                     data = {field: True if field in {"authorised", "accurate", "authority", "notApproval"}
                             else [{"category": "corporate_registration", "ready": True}] if field == "readiness"
-                            else [{"name": "example"}] if field in {"facilities", "equipment"}
-                            else ["example"] if field == "mineralProducts"
+                            else [{"name": "Facility A", "address": "1 Main Road", "state": "Lagos", "lga": "Ikeja",
+                                   "capacity": 100, "capacityUnit": "tonnes", "minerals": ["gold"], "methods": ["crushing"],
+                                   "facilityType": "covered_warehouse", "storageCondition": "ambient"}] if field == "facilities"
+                            else [{"name": "example"}] if field == "equipment"
+                            else ["example"] if field in LIST_FIELDS and field not in {"facilities", "equipment", "readiness", "regulatoryReadiness", "applicability"}
+                            else [] if field in {"applicability", "regulatoryReadiness"}
+                            else 100 if field == "monthlyCapacityKg"
+                            else 2020 if field == "yearEstablished"
                             else "example" for field in fields}
+                    if number == 3 and sector == "processing":
+                        data["primaryMethod"] = "crushing"
+                        data["methods"] = ["crushing"]
+                    if number == 5 and sector in {"processing", "warehousing"}:
+                        application = ParticipantApplication.objects.get(pk=app_id)
+                        equipment_field = "equipment" if sector == "processing" else "handlingEquipment"
+                        facility_id = application.steps["4"]["facilities"][0]["id"]
+                        data[equipment_field] = [{"name": "Crusher", "equipmentType": "crusher", "facilityId": facility_id, "quantity": 1}]
+                    if number == 6 and sector == "export":
+                        data["regulatoryReadiness"] = [
+                            {"category": category[0], "status": "available"}
+                            for category in READINESS_CATEGORIES[sector]
+                        ]
+                    if number == 6 and sector == "processing":
+                        application = ParticipantApplication.objects.get(pk=app_id)
+                        data["applicability"] = [
+                            {"category": category[0], "status": "applicable"}
+                            for category in required_readiness_categories(application)
+                            if category[0] == "environmental_assessment" or category[4]
+                        ]
                     if number == 8 and sector == "export":
                         data["secondDeclarationConfirmed"] = True
                     if number == 7:
+                        application = ParticipantApplication.objects.get(pk=app_id)
+                        categories = required_readiness_entries(application)
                         data["readiness"] = [
-                            {"category": f"category_{index}", "ready": index == 0,
-                             **({"reference": f"REF-{index}", "status": "ready"} if sector == "warehousing" else {})}
-                            for index in range(READINESS_COUNTS[sector])
+                            {"category": category, "ready": index == 0,
+                             **({"facilityId": facility_id} if facility_id else {}),
+                             **({"reference": f"REF-{index}", "status": "available"} if sector == "warehousing" else {})}
+                            for index, (category, facility_id) in enumerate(categories)
                         ]
                     saved = self.client.patch(reverse("participant-application-step", args=[app_id, number]), data, format="json")
                     self.assertEqual(saved.status_code, 200, saved.data)
@@ -197,13 +257,13 @@ class SectorPortalTests(APITestCase):
                 self.client.patch(readiness_url, {"readiness": readiness["readiness"][:-1]}, format="json")
                 incomplete = self.client.post(submit_url)
                 self.assertEqual(incomplete.status_code, 400, incomplete.data)
-                self.assertIn("steps.7.readiness.count", incomplete.data["error"]["details"]["missing"])
+                self.assertIn("steps.7.readiness.categories", incomplete.data["error"]["details"]["missing"])
                 self.client.patch(readiness_url, readiness, format="json")
                 with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
                     for version in (1, 2):
                         upload = SimpleUploadedFile(f"corporate-{version}.pdf", b"%PDF-1.4 test", content_type="application/pdf")
                         evidence = self.client.post(reverse("participant-application-documents", args=[app_id]), {
-                            "title": "category_0", "file": upload,
+                            "title": readiness["readiness"][0]["category"], "file": upload,
                         }, format="multipart")
                         self.assertEqual(evidence.status_code, 201, evidence.data)
                     submitted = self.client.post(submit_url)
@@ -216,6 +276,8 @@ class SectorPortalTests(APITestCase):
                 if sector == "processing":
                     desk_versions = list(ProcessingDocument.objects.order_by("version"))
                     self.assertEqual(desk_versions[1].previous_version_id, desk_versions[0].pk)
+                if sector in {"processing", "warehousing"}:
+                    self.assertEqual(ParticipantEquipment.objects.filter(application_id=app_id, is_active=True).count(), 1)
                 detail_url = reverse("participant-application-detail", args=[app_id])
                 self.assertEqual(self.client.get(detail_url).data["desk_application_id"],
                                  str(desk_models[sector].objects.get().pk))

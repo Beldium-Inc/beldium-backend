@@ -180,6 +180,10 @@ class Facility(TimeStampedModel):
     state = models.CharField(max_length=100, blank=True, db_index=True)
     lga = models.CharField(max_length=100, blank=True)
     capacity = models.CharField(max_length=100, blank=True, help_text="Rated throughput, e.g. '180 t/month'.")
+    facility_type = models.CharField(max_length=80, blank=True)
+    storage_condition = models.CharField(max_length=20, blank=True, default="")
+    minerals = models.JSONField(default=list, blank=True)
+    methods = models.JSONField(default=list, blank=True)
     workforce = models.PositiveIntegerField(default=0)
     is_active = models.BooleanField(default=True)
 
@@ -321,6 +325,7 @@ class ProcessingDocument(TimeStampedModel):
     processor = models.ForeignKey(
         Processor, on_delete=models.CASCADE, null=True, blank=True, related_name="documents"
     )
+    facility = models.ForeignKey("processing.Facility", on_delete=models.PROTECT, null=True, blank=True, related_name="documents")
     section = models.CharField(max_length=30, choices=SectionKey.choices, db_index=True)
     name = models.CharField(max_length=255)
     version = models.PositiveIntegerField(default=1)
