@@ -77,11 +77,10 @@ COMPLIANCE_PORTAL_ORIGINS = config(
     default="https://compliance.beldium.com,https://qualitycontrol.beldium.com,https://qac.beldium.com,https://finance.beldium.com,http://finance.localhost:8080,http://localhost:8080,http://qualitycontrol.localhost:8080,http://localhost:3000,http://localhost:5173",
     cast=lambda value: [x.strip() for x in value.split(",") if x.strip()],
 )
-SECTOR_OPERATOR_ORIGINS = (
-    "https://export.beldium.com", "https://processing.beldium.com",
-    "https://warehousing.beldium.com", "https://warehouse.beldium.com",
-    "http://export.localhost:8080", "http://processing.localhost:8080",
-    "http://warehousing.localhost:8080",
+SECTOR_OPERATOR_ORIGINS = config(
+    "SECTOR_OPERATOR_ORIGINS",
+    default="https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com,http://export.localhost:8080,http://processing.localhost:8080,http://warehousing.localhost:8080",
+    cast=lambda value: [x.strip() for x in value.split(",") if x.strip()],
 )
 for _origin in SECTOR_OPERATOR_ORIGINS:
     if _origin not in COMPLIANCE_PORTAL_ORIGINS:
@@ -120,6 +119,9 @@ QUALITY_PORTAL_URL = config(
     default="https://qualitycontrol.beldium.com" if DEPLOYED else "http://qualitycontrol.localhost:8080",
 )
 FINANCE_PORTAL_URL = config("FINANCE_PORTAL_URL", default="https://finance.beldium.com" if DEPLOYED else "http://finance.localhost:8080")
+EXPORT_PORTAL_URL = config("EXPORT_PORTAL_URL", default="https://export.beldium.com" if DEPLOYED else "http://export.localhost:8080")
+PROCESSING_PORTAL_URL = config("PROCESSING_PORTAL_URL", default="https://processing.beldium.com" if DEPLOYED else "http://processing.localhost:8080")
+WAREHOUSING_PORTAL_URL = config("WAREHOUSING_PORTAL_URL", default="https://warehousing.beldium.com" if DEPLOYED else "http://warehousing.localhost:8080")
 
 if DEPLOYED:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")

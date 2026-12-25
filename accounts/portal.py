@@ -1,13 +1,23 @@
 from django.conf import settings
+from urllib.parse import urlsplit
 
 from accounts.models import User
 
 
-SECTOR_SITE_ORIGINS = {
-    "export": ("https://export.beldium.com", "http://export.localhost:8080"),
-    "processing": ("https://processing.beldium.com", "http://processing.localhost:8080"),
-    "warehousing": ("https://warehousing.beldium.com", "https://warehouse.beldium.com", "http://warehousing.localhost:8080"),
-}
+def _sector_site_origins():
+    origins = {"export": [], "processing": [], "warehousing": []}
+    for origin in settings.SECTOR_OPERATOR_ORIGINS:
+        host = urlsplit(origin).hostname or ""
+        if host.startswith("export."):
+            origins["export"].append(origin.rstrip("/"))
+        elif host.startswith("processing."):
+            origins["processing"].append(origin.rstrip("/"))
+        elif host.startswith(("warehousing.", "warehouse.")):
+            origins["warehousing"].append(origin.rstrip("/"))
+    return {sector: tuple(values) for sector, values in origins.items()}
+
+
+SECTOR_SITE_ORIGINS = _sector_site_origins()
 
 
 def sector_site_for_origin(origin):
