@@ -235,6 +235,13 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
         if number == 5 and application.sector in {"processing", "warehousing"}:
             data = assign_equipment_ids(application, data)
         validate_operator_step(application, number, data)
+        if number == 1:
+            profile_fields = {
+                "registeredName": "legalName", "cacNumber": "rcNumber", "tin": "tin",
+                "businessEmail": "email", "businessPhone": "phone", "address": "address", "state": "state",
+            }
+            company_profile = {target: data[source] for source, target in profile_fields.items() if source in data}
+            services.sync_company_profile(application.organisation, company_profile, request.user)
         steps = dict(application.steps)
         steps[step] = data
         application.steps = steps

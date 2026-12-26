@@ -13,6 +13,7 @@ from organisations import rights
 from organisations.audit import record_event
 from organisations.identity_lock import refuse_verified_change
 from organisations.models import (
+    ADMIN_ROLES,
     MembershipRole,
     Organisation,
     OrganisationMembership,
@@ -41,15 +42,35 @@ def register_participant(request, *, sector, name, registration_number="", parti
         raise PermissionDenied("Register this company from its own sector portal.")
     membership = active_membership_in_sector(user, sector)
     if membership:
-        legacy = ParticipantApplication.objects.filter(
-            organisation=membership.organisation, sector=sector, flow_version=1,
-        ).first()
-        if legacy and sector in {"export", "processing", "warehousing"}:
-            upgrade_legacy_operator_application(legacy)
+        organisation = membership.organisation
+        same_company = name.strip().casefold() == organisation.name.strip().casefold()
+        registration_matches = not registration_number or registration_number.strip() == organisation.registration_number
+        if not same_company or not registration_matches:
+            raise ConflictError(
+                f"You already belong to {organisation.name} in this sector. A new registration cannot replace that company.",
+                code="already_in_sector",
+            )
+        legacy = None
+        if sector in {"export", "processing", "warehousing"}:
+            legacy = ParticipantApplication.objects.filter(
+                organisation=organisation, sector=sector, flow_version=1,
+            ).first()
+        if legacy:
+            if membership.role not in ADMIN_ROLES:
+                raise ConflictError(
+                    "Only an organisation admin can migrate this legacy application.",
+                    code="legacy_application_not_migratable",
+                )
+            if legacy.status != ParticipantApplication.Status.DRAFT:
+                raise ConflictError(
+                    "This legacy application has already been submitted and cannot be migrated.",
+                    code="legacy_application_not_migratable",
+                )
+            upgrade_legacy_operator_application(legacy, user=user)
             record_event(request, "operator_application.migrated_to_step_flow", organisation=legacy.organisation, sector=sector)
             return legacy
         raise ConflictError(
-            "You already belong to a company in this sector. The pilot allows one per person.",
+            "You already have an application for this company and sector. Registration will not replace it.",
             code="already_in_sector",
         )
     organisation_type = TYPE_FOR_SECTOR[sector]
@@ -90,12 +111,18 @@ def register_participant(request, *, sector, name, registration_number="", parti
 
 
 @transaction.atomic
-def upgrade_legacy_operator_application(application):
-    """Move a legacy draft into the step flow while retaining its old answers."""
+def upgrade_legacy_operator_application(application, *, user):
+    """Move an admin-owned legacy draft into the step flow, retaining old answers."""
     from onboarding.operator_flow import COMMON, SECTOR_FIELDS
 
     if application.sector not in {"export", "processing", "warehousing"}:
         raise ConflictError("This sector does not use the operator step flow.", code="wrong_application_flow")
+    if application.status != ParticipantApplication.Status.DRAFT:
+        raise ConflictError("Only a draft legacy application can be migrated.", code="legacy_application_not_draft")
+    if not OrganisationMembership.objects.filter(
+        organisation=application.organisation, user=user, is_active=True, role__in=ADMIN_ROLES,
+    ).exists():
+        raise PermissionDenied("Only an organisation admin can migrate a legacy application.")
     company = application.company if isinstance(application.company, dict) else {}
     representative = application.representative if isinstance(application.representative, dict) else {}
     operations = application.operations if isinstance(application.operations, dict) else {}
@@ -211,6 +238,7 @@ def sync_operator_equipment(application, rows):
     application.equipment_items.exclude(pk__in=active_ids).update(is_active=False)
 
 
+@transaction.atomic
 def create_operator_desk_record(application):
     """Put a version 2 submission in the existing sector desk queue."""
     from onboarding.operator_flow import READINESS_CATEGORIES
@@ -227,8 +255,18 @@ def create_operator_desk_record(application):
                 "submitted_at": application.submitted_at,
             },
         )
+        if not created and review.status != models.ApplicationStatus.DRAFT:
+            raise ConflictError(
+                "An export desk application already exists and has entered submission or review. It was left unchanged.",
+                code="desk_application_not_fresh",
+            )
         if created:
             desk.initialise(review)
+        else:
+            review.status = models.ApplicationStatus.SUBMITTED
+            review.submitted_at = application.submitted_at
+            review.created_by = application.submitted_by
+            review.save(update_fields=["status", "submitted_at", "created_by", "updated_at"])
         mapping = {"exporter": (1, 2, 3, 8), "product": (4,), "logistics": (5,), "customs": (6,), "quality": (7,)}
         for key, numbers in mapping.items():
             models.DomainReview.objects.filter(application=review, key=key).update(
@@ -245,8 +283,18 @@ def create_operator_desk_record(application):
                 "submitted_at": application.submitted_at,
             },
         )
+        if not created and review.status != models.ApplicationStatus.DRAFT:
+            raise ConflictError(
+                "A warehousing desk application already exists and has entered submission or review. It was left unchanged.",
+                code="desk_application_not_fresh",
+            )
         if created:
             desk.initialise(review)
+        else:
+            review.status = models.ApplicationStatus.SUBMITTED
+            review.submitted_at = application.submitted_at
+            review.created_by = application.submitted_by
+            review.save(update_fields=["status", "submitted_at", "created_by", "updated_at"])
         mapping = {"operator": (1, 2, 8), "storage": (3,), "facility": (4,), "equipment": (5,), "safety": (6,), "quality": (7,)}
         for key, numbers in mapping.items():
             models.DomainReview.objects.filter(application=review, key=key).update(
@@ -261,6 +309,13 @@ def create_operator_desk_record(application):
         services = steps.get("3", {})
         review = models.ProcessingApplication.objects.filter(processor=profile).order_by("-created_at").first()
         created = review is None
+        if review and (
+            review.stage != models.ApplicationStage.NEW or review.decision or review.submitted_on is not None
+        ):
+            raise ConflictError(
+                "A processing desk application already exists and has entered review or decision. It was left unchanged.",
+                code="desk_application_not_fresh",
+            )
         processing_type = _processing_type_from_steps(services, profile.processing_type)
         values = dict(
             processor=profile, organisation=application.organisation,

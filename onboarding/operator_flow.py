@@ -183,8 +183,7 @@ def required_readiness_categories(application):
         return categories
     services = application.steps.get("3", {})
     methods = services.get("methods", []) if isinstance(services, dict) else []
-    if not isinstance(methods, list):
-        methods = []
+    methods = list(methods) if isinstance(methods, list) else []
     primary = services.get("primaryMethod") if isinstance(services, dict) else None
     if isinstance(primary, str) and primary:
         methods.append(primary)
@@ -225,7 +224,7 @@ LIST_FIELDS = {
 PROCESSING_METHODS = {
     "crushing", "screening", "drying", "sorting", "washing", "dewatering", "flotation",
     "gravity_separation", "beneficiation", "concentration", "magnetic_separation",
-    "milling", "smelting", "refining", "baling",
+    "blending", "other",
 }
 OBJECT_FIELDS = set()
 DECLARATION_FIELDS = {"authorised", "accurate", "authority", "notApproval", "secondDeclarationConfirmed"}

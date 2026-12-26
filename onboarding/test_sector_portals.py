@@ -76,9 +76,74 @@ class SectorPortalTests(APITestCase):
         self.assertEqual(by_key["tailings_management"]["methods"], ["beneficiation", "flotation", "concentration", "gravity_separation"])
         self.assertEqual(by_key["facility_operating_authorisation"]["scope"], "facility")
 
+    def test_readiness_category_lookup_does_not_change_saved_methods(self):
+        owner = User.objects.create_user("methods-owner@example.test", "SafePassword-2026!")
+        organisation = Organisation.objects.create(name="Methods Ltd", organisation_type=OrganisationType.PROCESSING_COMPANY)
+        application = ParticipantApplication.objects.create(
+            organisation=organisation, sector="processing", flow_version=2,
+            steps={"3": {"methods": ["flotation"], "primaryMethod": "crushing"}}, created_by=owner,
+        )
+        saved_methods = list(application.steps["3"]["methods"])
+
+        required_readiness_categories(application)
+        required_readiness_categories(application)
+
+        self.assertEqual(application.steps["3"]["methods"], saved_methods)
+
+    def test_legacy_operator_draft_migration_requires_admin_and_same_company(self):
+        owner = User.objects.create_user("legacy-admin@example.test", "SafePassword-2026!", portal="processing")
+        member = User.objects.create_user("legacy-member@example.test", "SafePassword-2026!", portal="processing")
+        organisation = Organisation.objects.create(
+            name="Legacy Processor Ltd", organisation_type=OrganisationType.PROCESSING_COMPANY,
+        )
+        OrganisationMembership.objects.create(organisation=organisation, user=owner, role="owner")
+        OrganisationMembership.objects.create(organisation=organisation, user=member, role="member")
+        legacy = ParticipantApplication.objects.create(
+            organisation=organisation, sector="processing", flow_version=1, created_by=owner,
+        )
+        self.client.force_authenticate(member)
+        denied = self.client.post(reverse("participant-application-list"), {
+            "sector": "processing", "name": "Legacy Processor Ltd",
+        }, format="json")
+        self.assertEqual(denied.status_code, 409, denied.data)
+        self.assertEqual(denied.data["error"]["code"], "legacy_application_not_migratable")
+        different_company = self.client.post(reverse("participant-application-list"), {
+            "sector": "processing", "name": "A New Processor Ltd",
+        }, format="json")
+        self.assertEqual(different_company.status_code, 409, different_company.data)
+        self.assertEqual(different_company.data["error"]["code"], "already_in_sector")
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.flow_version, 1)
+
+        self.client.force_authenticate(owner)
+        migrated = self.client.post(reverse("participant-application-list"), {
+            "sector": "processing", "name": "Legacy Processor Ltd",
+        }, format="json")
+        self.assertEqual(migrated.status_code, 201, migrated.data)
+        self.assertEqual(migrated.data["flow_version"], 2)
+
+    def test_submitted_legacy_application_is_not_migrated(self):
+        owner = User.objects.create_user("submitted-legacy@example.test", "SafePassword-2026!", portal="export")
+        organisation = Organisation.objects.create(name="Submitted Export Ltd", organisation_type=OrganisationType.EXPORTER)
+        OrganisationMembership.objects.create(organisation=organisation, user=owner, role="owner")
+        legacy = ParticipantApplication.objects.create(
+            organisation=organisation, sector="export", flow_version=1, status="submitted", created_by=owner,
+        )
+        self.client.force_authenticate(owner)
+        response = self.client.post(reverse("participant-application-list"), {
+            "sector": "export", "name": "Submitted Export Ltd",
+        }, format="json")
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data["error"]["code"], "legacy_application_not_migratable")
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.flow_version, 1)
+
     def test_legacy_operator_draft_is_upgraded_in_place(self):
         owner = User.objects.create_user("legacy-export@example.test", "SafePassword-2026!", portal="export")
-        organisation = Organisation.objects.create(name="Legacy Export Ltd", organisation_type=OrganisationType.EXPORTER)
+        organisation = Organisation.objects.create(
+            name="Legacy Export Ltd", organisation_type=OrganisationType.EXPORTER,
+            registration_number="RC-LEGACY",
+        )
         OrganisationMembership.objects.create(organisation=organisation, user=owner, role="owner")
         legacy = ParticipantApplication.objects.create(
             organisation=organisation, sector="export", flow_version=1,
@@ -215,7 +280,12 @@ class SectorPortalTests(APITestCase):
                             else [] if field in {"applicability", "regulatoryReadiness"}
                             else 100 if field == "monthlyCapacityKg"
                             else 2020 if field == "yearEstablished"
+                            else "operator@example.test" if field == "businessEmail"
                             else "example" for field in fields}
+                    if number == 1:
+                        application = ParticipantApplication.objects.get(pk=app_id)
+                        data["registeredName"] = application.organisation.name
+                        data["cacNumber"] = application.organisation.registration_number
                     if number == 3 and sector == "processing":
                         data["primaryMethod"] = "crushing"
                         data["methods"] = ["crushing"]
@@ -270,6 +340,13 @@ class SectorPortalTests(APITestCase):
                 self.assertEqual(submitted.status_code, 200, submitted.data)
                 self.assertTrue(submitted.data["reference"])
                 self.assertEqual(submitted.data["status"], "submitted")
+                application = ParticipantApplication.objects.get(pk=app_id)
+                self.assertEqual(application.organisation.verification_status, "under_review")
+                from common.exceptions import ConflictError
+                from onboarding.services import create_operator_desk_record
+                with self.assertRaises(ConflictError) as conflict:
+                    create_operator_desk_record(application)
+                self.assertEqual(conflict.exception.code, "desk_application_not_fresh")
                 self.assertEqual(desk_models[sector].objects.count(), 1)
                 self.assertEqual(list(evidence_models[sector].objects.order_by("version").values_list("version", "is_current")),
                                  [(1, False), (2, True)])

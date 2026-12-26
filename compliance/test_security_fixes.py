@@ -124,16 +124,20 @@ class VerifiedCompanyLockTests(SecurityFixTestCase):
         application = ParticipantApplication.objects.get(pk=created.data["id"])
         organisation = application.organisation
         Organisation.objects.filter(pk=organisation.pk).update(verification_status="verified")
-        url = reverse("participant-application-save-section", args=[application.id, "company"])
+        url = reverse("participant-application-step", args=[application.id, 1])
 
-        renamed = self.client.put(url, {"legalName": "Different Ltd"}, format="json")
+        renamed = self.client.patch(url, {"registeredName": "Different Ltd", "cacNumber": "RC-NEW"}, format="json")
         self.assertEqual(renamed.status_code, status.HTTP_409_CONFLICT, renamed.data)
         self.assertEqual(error_code(renamed), "change_request_required")
         organisation.refresh_from_db()
         self.assertEqual(organisation.name, "Jos Processing Ltd")
 
-        same = self.client.put(url, {"legalName": "Jos Processing Ltd", "phone": "+2348012345678"}, format="json")
+        same = self.client.patch(url, {"registeredName": "Jos Processing Ltd", "cacNumber": "", "businessPhone": "+2348012345678"}, format="json")
         self.assertEqual(same.status_code, status.HTTP_200_OK, same.data)
+        organisation.refresh_from_db()
+        self.assertEqual(organisation.name, "Jos Processing Ltd")
+        self.assertEqual(organisation.registration_number, "")
+        self.assertEqual(organisation.phone_number, "+2348012345678")
 
 
 class UploadTypeTests(SecurityFixTestCase):

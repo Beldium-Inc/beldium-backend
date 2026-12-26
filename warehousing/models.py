@@ -323,8 +323,8 @@ class WarehousingDocument(TimeStampedModel):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=["application", "document_type", "facility", "version"], name="unique_warehousing_document_version"),
-            models.UniqueConstraint(fields=["application", "document_type", "facility"], condition=models.Q(is_current=True), name="unique_current_warehousing_document"),
+            models.UniqueConstraint(fields=["application", "document_type", "facility", "version"], nulls_distinct=False, name="unique_warehousing_document_version"),
+            models.UniqueConstraint(fields=["application", "document_type", "facility"], condition=models.Q(is_current=True), nulls_distinct=False, name="unique_current_warehousing_document"),
         ]
         ordering = ["-created_at"]
 
