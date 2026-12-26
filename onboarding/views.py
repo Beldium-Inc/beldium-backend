@@ -1,5 +1,8 @@
+import secrets
+
 from django.conf import settings
-from django.db import transaction
+from django.db.models import OuterRef, Subquery
+from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
@@ -23,6 +26,14 @@ from onboarding.models import (
     RegulatorAccessRequest,
 )
 from onboarding.participants import ADMIN_SECTIONS, SECTIONS
+from onboarding.operator_flow import (
+    SECOND_EXPORT_DECLARATION,
+    missing_fields,
+    assign_facility_ids,
+    assign_equipment_ids,
+    readiness_catalogue,
+    validate_operator_step,
+)
 from onboarding.serializers import (
     OnboardingOptionSerializer,
     ParticipantApplicationSerializer,
@@ -124,10 +135,34 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
     permission_classes = [IsAuthenticated]
     queryset = ParticipantApplication.objects.none()
 
+    @extend_schema(parameters=[OpenApiParameter("sector", OpenApiTypes.STR, required=True, enum=["export", "processing", "warehousing"])], responses=OpenApiTypes.OBJECT)
+    @action(detail=False, methods=["get"], url_path="readiness-categories", permission_classes=[AllowAny])
+    def readiness_categories(self, request):
+        sector = request.query_params.get("sector", "")
+        if sector not in {"export", "processing", "warehousing"}:
+            raise ValidationError({"sector": "Choose export, processing or warehousing."})
+        return Response({"sector": sector, "provisional": True, "categories": readiness_catalogue(sector)})
+
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return self.queryset
         qs = ParticipantApplication.objects.select_related("organisation").prefetch_related("documents")
+        from export.models import ExportApplication
+        from processing.models import ProcessingApplication
+        from warehousing.models import WarehousingApplication
+
+        export_desk = ExportApplication.objects.filter(exporter__organisation_id=OuterRef("organisation_id")).order_by("-created_at")
+        processing_desk = ProcessingApplication.objects.filter(organisation_id=OuterRef("organisation_id")).order_by("-created_at")
+        warehouse_desk = WarehousingApplication.objects.filter(warehouse__organisation_id=OuterRef("organisation_id")).order_by("-created_at")
+        qs = qs.annotate(
+            _export_desk_status=Subquery(export_desk.values("status")[:1]),
+            _export_desk_id=Subquery(export_desk.values("pk")[:1]),
+            _processing_desk_status=Subquery(processing_desk.values("stage")[:1]),
+            _processing_desk_decision=Subquery(processing_desk.values("decision")[:1]),
+            _processing_desk_id=Subquery(processing_desk.values("pk")[:1]),
+            _warehousing_desk_status=Subquery(warehouse_desk.values("status")[:1]),
+            _warehousing_desk_id=Subquery(warehouse_desk.values("pk")[:1]),
+        )
         user = self.request.user
         if user.is_staff or user.is_superuser:
             return qs
@@ -138,7 +173,7 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
             organisation=application.organisation, user=self.request.user, is_active=True,
         ).first()
 
-    def _locked(self, pk):
+    def _locked(self, pk, *, flow_version=1):
         """The application, locked for this transaction, checked against the
         caller's own memberships rather than any id they sent."""
         visible = get_object_or_404(self.get_queryset(), pk=pk)
@@ -152,6 +187,8 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
             raise PermissionDenied("Only members of this company may change its application.")
         if application.status != ParticipantApplication.Status.DRAFT:
             raise ConflictError("This application has been submitted and can no longer be changed.", code="application_submitted")
+        if flow_version is not None and application.flow_version != flow_version:
+            raise ConflictError("Use the application steps for this company.", code="wrong_application_flow")
         return application, membership
 
     @extend_schema(request=ParticipantRegisterSerializer, responses={201: ParticipantApplicationSerializer})
@@ -160,6 +197,102 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
         serializer.is_valid(raise_exception=True)
         application = services.register_participant(request, **serializer.validated_data)
         return Response(self.get_serializer(application).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(request=OpenApiTypes.OBJECT, responses=OpenApiTypes.OBJECT)
+    @action(detail=True, methods=["get", "patch"], url_path=r"steps/(?P<step>[1-8])")
+    @transaction.atomic
+    def step(self, request, pk=None, step=None):
+        """Persist one step of the new operator application across sessions."""
+        application = self.get_object()
+        if application.flow_version != 2:
+            raise ConflictError("This is a legacy application.", code="wrong_application_flow")
+        number = int(step)
+        if request.method == "GET":
+            data = application.steps.get(step, {})
+            if not data and number == 1:
+                organisation = application.organisation
+                data = {"registeredName": organisation.name, "cacNumber": organisation.registration_number,
+                        "tin": organisation.tax_identifier, "businessEmail": organisation.email,
+                        "businessPhone": organisation.phone_number, "address": organisation.address,
+                        "state": organisation.state}
+            elif not data and number == 2:
+                data = {"fullName": request.user.full_name, "workEmail": request.user.email,
+                        "phone": request.user.phone_number}
+            payload = {"step": number, "data": data, "last_step": application.last_step}
+            if application.sector == "export" and number == 8:
+                payload["second_declaration_text"] = SECOND_EXPORT_DECLARATION
+            return Response(payload)
+        application, membership = self._locked(pk, flow_version=2)
+        if number in {1, 2, 8} and membership.role not in ADMIN_ROLES:
+            raise PermissionDenied("Only your company admin can save this step.")
+        data = request.data
+        if not isinstance(data, dict):
+            raise ValidationError({"data": "Send a JSON object for this step."})
+        if len(str(data)) > 100_000:
+            raise ValidationError({"data": "This step is too large."})
+        if number == 4 and "facilities" in data:
+            data = assign_facility_ids(application, data)
+        if number == 5 and application.sector in {"processing", "warehousing"}:
+            data = assign_equipment_ids(application, data)
+        validate_operator_step(application, number, data)
+        if number == 1:
+            profile_fields = {
+                "registeredName": "legalName", "cacNumber": "rcNumber", "tin": "tin",
+                "businessEmail": "email", "businessPhone": "phone", "address": "address", "state": "state",
+            }
+            company_profile = {target: data[source] for source, target in profile_fields.items() if source in data}
+            services.sync_company_profile(application.organisation, company_profile, request.user)
+        steps = dict(application.steps)
+        steps[step] = data
+        application.steps = steps
+        application.last_step = max(application.last_step, number)
+        application.save(update_fields=["steps", "last_step", "updated_at"])
+        if number == 5 and application.sector in {"processing", "warehousing"}:
+            equipment_field = "equipment" if application.sector == "processing" else "handlingEquipment"
+            services.sync_operator_equipment(application, data.get(equipment_field, []))
+        record_event(request, "participant.step_saved", organisation=application.organisation, step=number)
+        return Response({"step": number, "data": data, "last_step": application.last_step})
+
+    @extend_schema(request=None, responses=ParticipantApplicationSerializer)
+    @action(detail=True, methods=["post"], url_path="submit-operator")
+    @transaction.atomic
+    def submit_operator(self, request, pk=None):
+        application, membership = self._locked(pk, flow_version=2)
+        if membership.role not in ADMIN_ROLES:
+            raise PermissionDenied("Only your company admin can submit this application.")
+        missing = missing_fields(application)
+        if missing:
+            raise ValidationError({"missing": missing, "detail": "The application is not complete yet."})
+        now = timezone.now()
+        prefix = {"export": "BEC-EXP", "processing": "BPC-APP", "warehousing": "BWC-APP"}[application.sector]
+        application.status = ParticipantApplication.Status.SUBMITTED
+        application.submitted_at = now
+        application.submitted_by = request.user
+        step_eight = application.steps.get("8", {})
+        application.declarations = {
+            "operator_flow_version": 1,
+            "confirmed_by": str(request.user.pk),
+            "confirmed_at": now.isoformat(),
+            "answers": {key: value for key, value in step_eight.items() if isinstance(value, bool)},
+            "export_second_declaration_text": SECOND_EXPORT_DECLARATION if application.sector == "export" else "",
+        }
+        for attempt in range(10):
+            application.reference = f"{prefix}-{now.year}-{secrets.token_hex(5).upper()}"
+            try:
+                with transaction.atomic():
+                    application.save(update_fields=["reference", "status", "submitted_at", "submitted_by", "declarations", "updated_at"])
+                break
+            except IntegrityError:
+                if attempt == 9:
+                    raise
+        organisation = application.organisation
+        organisation.verification_status = "under_review"
+        organisation.submitted_at = now
+        organisation.save(update_fields=["verification_status", "submitted_at", "updated_at"])
+        review = services.create_operator_desk_record(application)
+        record_event(request, "operator_application.submitted", organisation=organisation,
+                     sector=application.sector, reference=application.reference, desk_application_id=str(review.pk))
+        return Response(self.get_serializer(application).data)
 
     @extend_schema(
         parameters=[OpenApiParameter("section", OpenApiTypes.STR, OpenApiParameter.PATH, enum=SECTIONS)],
@@ -201,19 +334,36 @@ class ParticipantApplicationViewSet(mixins.ListModelMixin, mixins.RetrieveModelM
     def documents(self, request, pk=None):
         """Upload one document under the title the sector asks for. Any
         member may upload; a second upload under a title replaces the first."""
-        application, _membership = self._locked(pk)
+        application, _membership = self._locked(pk, flow_version=None)
         serializer = ParticipantDocumentUploadSerializer(data=request.data, context={"application": application})
         serializer.is_valid(raise_exception=True)
         upload = serializer.validated_data["file"]
-        document, created = ParticipantDocument.objects.get_or_create(
-            application=application, title=serializer.validated_data["title"],
-            defaults={"file": upload, "original_name": upload.name[:255], "uploaded_by": request.user},
-        )
-        if not created:
-            document.file = upload
-            document.original_name = upload.name[:255]
-            document.uploaded_by = request.user
-            document.save(update_fields=["file", "original_name", "uploaded_by", "updated_at"])
+        title = serializer.validated_data["title"]
+        facility_id = serializer.validated_data.get("facility_id", "")
+        current = ParticipantDocument.objects.select_for_update().filter(
+            application=application, title=title, facility_id=facility_id, is_current=True,
+        ).first()
+        if application.flow_version == 2:
+            if current:
+                current.is_current = False
+                current.save(update_fields=["is_current", "updated_at"])
+            document = ParticipantDocument.objects.create(
+                application=application, title=title, file=upload,
+                facility_id=facility_id,
+                original_name=upload.name[:255], uploaded_by=request.user,
+                version=current.version + 1 if current else 1, previous_version=current,
+            )
+        elif current:
+            current.file = upload
+            current.original_name = upload.name[:255]
+            current.uploaded_by = request.user
+            current.save(update_fields=["file", "original_name", "uploaded_by", "updated_at"])
+            document = current
+        else:
+            document = ParticipantDocument.objects.create(
+                application=application, title=title, file=upload,
+                original_name=upload.name[:255], uploaded_by=request.user,
+            )
         record_event(request, "participant.document_uploaded", organisation=application.organisation, title=document.title)
         application = self.get_queryset().get(pk=application.pk)
         return Response(self.get_serializer(application).data, status=status.HTTP_201_CREATED)

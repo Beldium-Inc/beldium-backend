@@ -12,6 +12,8 @@ from onboarding.models import (
     RegulatorAccessRequest,
 )
 from onboarding.participants import REQUIREMENTS, TYPE_FOR_SECTOR, missing_items
+from onboarding.operator_flow import missing_fields, readiness_catalogue
+from onboarding.services import operator_desk_state
 from organisations.models import ADMIN_ROLES, SECTOR_SLUGS, ParticipantSubtype
 
 
@@ -61,10 +63,12 @@ class ParticipantDocumentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ParticipantDocument
-        fields = ["id", "title", "file_name", "created_at", "updated_at"]
+        fields = ["id", "title", "facility_id", "file_name", "version", "is_current", "previous_version", "created_at", "updated_at"]
 
 
 class ParticipantApplicationSerializer(serializers.ModelSerializer):
+    status = serializers.SerializerMethodField()
+    desk_application_id = serializers.SerializerMethodField()
     organisation = serializers.SerializerMethodField()
     documents = ParticipantDocumentSerializer(many=True, read_only=True)
     my_role = serializers.SerializerMethodField()
@@ -75,6 +79,7 @@ class ParticipantApplicationSerializer(serializers.ModelSerializer):
         model = ParticipantApplication
         fields = [
             "id", "sector", "status", "participant_subtype", "organisation",
+            "flow_version", "steps", "last_step", "reference", "desk_application_id",
             "company", "operations", "sites", "representative", "declarations",
             "documents", "my_role", "can_submit", "missing",
             "submitted_at", "created_at", "updated_at",
@@ -102,7 +107,14 @@ class ParticipantApplicationSerializer(serializers.ModelSerializer):
         )
 
     def get_missing(self, obj) -> list[str]:
-        return missing_items(obj)
+        return missing_fields(obj) if obj.flow_version == 2 else missing_items(obj)
+
+    def get_status(self, obj) -> str:
+        return operator_desk_state(obj)[0]
+
+    def get_desk_application_id(self, obj) -> str | None:
+        desk_id = operator_desk_state(obj)[1]
+        return str(desk_id) if desk_id else None
 
 
 class ParticipantRegisterSerializer(serializers.Serializer):
@@ -186,6 +198,7 @@ def clean_section(section, data):
 
 class ParticipantDocumentUploadSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=200)
+    facility_id = serializers.CharField(max_length=36, required=False, allow_blank=True, default="")
     file = serializers.FileField()
 
     def validate_file(self, value):
@@ -193,10 +206,34 @@ class ParticipantDocumentUploadSerializer(serializers.Serializer):
 
     def validate_title(self, value):
         application = self.context["application"]
+        if application.flow_version == 2:
+            allowed = {entry["key"] for entry in readiness_catalogue(application.sector)}
+            if value not in allowed:
+                raise serializers.ValidationError("Choose a category from the server checklist.")
+            step = application.steps.get("7", {})
+            readiness = step.get("readiness", []) if isinstance(step, dict) else []
+            categories = {entry.get("category") for entry in readiness if isinstance(entry, dict)}
+            if value not in categories or len(value) > 100:
+                raise serializers.ValidationError("Choose a category declared in step 7 first.")
+            return value
         titles = [title for title, _ in REQUIREMENTS[application.sector]["documents"]]
         if value not in titles:
             raise serializers.ValidationError("This sector does not ask for a document with that title.")
         return value
+
+    def validate(self, attrs):
+        application = self.context["application"]
+        if application.flow_version != 2:
+            return attrs
+        category = next((item for item in readiness_catalogue(application.sector) if item["key"] == attrs["title"]), None)
+        facility_id = attrs.get("facility_id", "")
+        facility_rows = application.steps.get("4", {}).get("facilities", [])
+        valid_ids = {row.get("id") for row in facility_rows if isinstance(row, dict)}
+        if category and category["scope"] == "facility" and facility_id not in valid_ids:
+            raise serializers.ValidationError({"facility_id": "Choose a facility from step 4 for this category."})
+        if category and category["scope"] != "facility" and facility_id:
+            raise serializers.ValidationError({"facility_id": "Organisation evidence must not name a facility."})
+        return attrs
 
 
 # Regulator access request
