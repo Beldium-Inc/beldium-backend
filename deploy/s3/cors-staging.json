@@ -9,10 +9,12 @@
         "http://export.localhost:8080",
         "http://processing.localhost:8080",
         "http://warehousing.localhost:8080",
+        "http://insurance.localhost:8080",
         "https://export.beldium.com",
         "https://processing.beldium.com",
         "https://warehousing.beldium.com",
-        "https://warehouse.beldium.com"
+        "https://warehouse.beldium.com",
+        "https://insurance.beldium.com"
       ],
       "AllowedMethods": [
         "POST"
