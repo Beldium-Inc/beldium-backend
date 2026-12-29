@@ -31,6 +31,8 @@ class User(AbstractBaseUser, PermissionsMixin):
         REGULATORY_ORGANISATION = "regulatory-org", "Regulatory / Oversight Organisation"
         REGULATORY_OFFICER = "regulatory-officer", "Regulatory / Oversight Officer"
         INDEPENDENT = "independent", "Independent Mining Compliance Professional"
+        PARTICIPANT = "participant", "Sector participant"
+        PARTICIPANT_MEMBER = "participant-member", "Sector participant member"
 
     class Portal(models.TextChoices):
         COMPLIANCE = "compliance", "Compliance"
@@ -41,6 +43,7 @@ class User(AbstractBaseUser, PermissionsMixin):
         WAREHOUSING = "warehousing", "Warehousing"
         FINANCE = "finance", "Finance Hub"
         INSURANCE = "insurance", "Insurance"
+        MANUFACTURING = "manufacturing", "Manufacturing Hub"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     email = models.EmailField(unique=True, db_index=True)
@@ -56,7 +59,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     # check in VerifiedTokenObtainPairSerializer rather than locked out.
     portal = models.CharField(max_length=20, choices=Portal.choices, blank=True)
     registration_path = models.CharField(max_length=20, choices=[("organisation", "Organisation"), ("independent", "Independent"), ("join", "Join")], blank=True)
-    registration_sector = models.CharField(max_length=20, choices=[("mining", "Mining"), ("processing", "Processing"), ("export", "Export"), ("quality", "Quality & Control"), ("warehousing", "Warehousing"), ("logistics", "Logistics"), ("marketplace", "Marketplace"), ("governance", "Governance"), ("finance", "Finance"), ("insurance", "Insurance")], blank=True)
+    registration_sector = models.CharField(max_length=20, choices=[("mining", "Mining"), ("processing", "Processing"), ("export", "Export"), ("quality", "Quality & Control"), ("warehousing", "Warehousing"), ("logistics", "Logistics"), ("marketplace", "Marketplace"), ("governance", "Governance"), ("finance", "Finance"), ("insurance", "Insurance"), ("manufacturing", "Manufacturing")], blank=True)
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
     email_verified_at = models.DateTimeField(null=True, blank=True)

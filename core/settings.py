@@ -79,7 +79,7 @@ COMPLIANCE_PORTAL_ORIGINS = config(
 )
 SECTOR_OPERATOR_ORIGINS = config(
     "SECTOR_OPERATOR_ORIGINS",
-    default="https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com,https://insurance.beldium.com,http://export.localhost:8080,http://processing.localhost:8080,http://warehousing.localhost:8080,http://insurance.localhost:8080",
+    default="https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com,https://insurance.beldium.com,https://manufacturing.beldium.com,http://export.localhost:8080,http://processing.localhost:8080,http://warehousing.localhost:8080,http://insurance.localhost:8080,http://manufacturing.localhost:8080",
     cast=lambda value: [x.strip() for x in value.split(",") if x.strip()],
 )
 for _origin in SECTOR_OPERATOR_ORIGINS:
@@ -123,6 +123,7 @@ EXPORT_PORTAL_URL = config("EXPORT_PORTAL_URL", default="https://export.beldium.
 PROCESSING_PORTAL_URL = config("PROCESSING_PORTAL_URL", default="https://processing.beldium.com" if DEPLOYED else "http://processing.localhost:8080")
 WAREHOUSING_PORTAL_URL = config("WAREHOUSING_PORTAL_URL", default="https://warehousing.beldium.com" if DEPLOYED else "http://warehousing.localhost:8080")
 INSURANCE_PORTAL_URL = config("INSURANCE_PORTAL_URL", default="https://insurance.beldium.com" if DEPLOYED else "http://insurance.localhost:8080")
+MANUFACTURING_PORTAL_URL = config("MANUFACTURING_PORTAL_URL", default="https://manufacturing.beldium.com" if DEPLOYED else "http://manufacturing.localhost:8080")
 
 if DEPLOYED:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
@@ -159,6 +160,7 @@ INSTALLED_APPS = [
     "quality",
     "finance",
     "insurance",
+    "manufacturing",
     "ecosystem",
     "careers",
     "vault",

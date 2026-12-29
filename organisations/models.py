@@ -42,6 +42,7 @@ class OrganisationType(models.TextChoices):
     MARKET_PARTICIPANT = "market_participant", "Market participant"
     FINANCING_INSTITUTION = "financing_institution", "Financing institution"
     INSURANCE_INSTITUTION = "insurance_institution", "Insurance institution"
+    MANUFACTURING_INSTITUTION = "manufacturing_institution", "Manufacturing institution"
 
 
 class ParticipantSubtype(models.TextChoices):
@@ -63,6 +64,7 @@ SECTOR_CHOICES = [
     ("marketplace", "Marketplace"),
     ("finance", "Finance"),
     ("insurance", "Insurance"),
+    ("manufacturing", "Manufacturing"),
 ]
 SECTOR_SLUGS = [slug for slug, _ in SECTOR_CHOICES]
 
@@ -76,6 +78,7 @@ SECTOR_FOR_TYPE = {
     OrganisationType.MARKET_PARTICIPANT: "marketplace",
     OrganisationType.FINANCING_INSTITUTION: "finance",
     OrganisationType.INSURANCE_INSTITUTION: "insurance",
+    OrganisationType.MANUFACTURING_INSTITUTION: "manufacturing",
 }
 
 

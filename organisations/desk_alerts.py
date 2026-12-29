@@ -27,14 +27,16 @@ logger = logging.getLogger(__name__)
 SECTOR_FOR_PORTAL = {
     User.Portal.MINER: "mining",
     User.Portal.LOGISTICS: "logistics",
+    User.Portal.MANUFACTURING: "manufacturing",
 }
 
-SECTOR_LABELS = {"mining": "mining", "logistics": "logistics"}
+SECTOR_LABELS = {"mining": "mining", "logistics": "logistics", "manufacturing": "manufacturing"}
 
 # Where the desk lands for each sector on the compliance frontend.
 DESK_PATHS = {
     "mining": "/mining/applications",
     "logistics": "/logistics/operator/applications",
+    "manufacturing": "/manufacturing/applications",
 }
 
 

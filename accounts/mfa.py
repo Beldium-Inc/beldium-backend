@@ -232,9 +232,13 @@ def is_required(user) -> bool:
     """
     from django.conf import settings
 
-    if not getattr(settings, "SECOND_FACTOR_ENFORCED", False):
-        return False
     if not user or not getattr(user, "is_authenticated", False):
+        return False
+    from manufacturing.models import ProfessionalEligibilityRecord
+    latest_manufacturing = ProfessionalEligibilityRecord.objects.filter(user=user).order_by("-version", "-created_at").first()
+    if latest_manufacturing and latest_manufacturing.status in {"Approved", "Conditionally approved"} and (not latest_manufacturing.valid_until or latest_manufacturing.valid_until >= timezone.localdate()):
+        return True
+    if not getattr(settings, "SECOND_FACTOR_ENFORCED", False):
         return False
     from quality.permissions import role_codes
 

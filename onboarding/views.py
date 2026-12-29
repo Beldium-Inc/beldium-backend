@@ -114,6 +114,20 @@ class OnboardingMeView(APIView):
         if sector not in SECTOR_SLUGS:
             raise ValidationError({"sector": [f"Choose one of: {', '.join(SECTOR_SLUGS)}."]})
         payload = rights.build_me(request.user, sector)
+        if sector == "manufacturing":
+            from manufacturing.permissions import professional_record
+            manufacturing_professional = professional_record(request.user, require_mfa=False)
+            if manufacturing_professional:
+                payload.update({
+                    "dashboard": "partner",
+                    "membership_status": "active",
+                    "membership_role": manufacturing_professional.role,
+                    "manufacturing_professional": {
+                        "reference": manufacturing_professional.reference,
+                        "status": manufacturing_professional.status,
+                        "authority": manufacturing_professional.authority,
+                    },
+                })
         # Operator dashboards are sector-specific only after the organisation
         # has been verified. During review, keep the shared applicant view.
         if (
@@ -121,7 +135,7 @@ class OnboardingMeView(APIView):
             and payload["membership_status"] == "active"
             and (sector in {"insurance", "finance"} or payload.get("organisation", {}).get("verification_status") == "verified")
         ):
-            payload["dashboard"] = {"export": "exporter", "processing": "processor", "warehousing": "operator", "insurance": "operator", "finance": "operator"}.get(sector, "applicant")
+            payload["dashboard"] = {"export": "exporter", "processing": "processor", "warehousing": "operator", "insurance": "operator", "finance": "operator", "manufacturing": "operator"}.get(sector, "applicant")
         return Response(payload)
 
 
