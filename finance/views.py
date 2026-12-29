@@ -110,6 +110,8 @@ def _finance_application_payload(application):
         "step": application.current_step, "submitted": application.submitted_at,
         "institution": ({
             "id": str(application.institution.organisation_id),
+            "organisationId": str(application.institution.organisation_id),
+            "financeInstitutionId": str(application.institution_id),
             "name": application.institution.organisation.name,
             "classification": application.institution.classification,
             "status": application.institution.status,
@@ -617,7 +619,7 @@ class FinanceComplianceCaseView(APIView):
                 reviewer.case_ids = [*reviewer.case_ids, str(case.id)]
                 reviewer.save(update_fields=["case_ids", "updated_at"])
             case.assigned_officer_id = reviewer.user_id
-            case.status = FinanceInstitutionStatus.UNDER_REVIEW
+            case.status = FinanceInstitutionStatus.PRELIMINARY
         elif action == "conflict":
             reason = str(request.data.get("reason", "")).strip()
             if not reason:
@@ -654,7 +656,7 @@ class FinanceComplianceCaseView(APIView):
             deadline = date.fromisoformat(str(request.data["deadline"])) if request.data.get("deadline") else None
             item = FinanceCaseRequest.objects.create(case=case, subject=subject, detail=detail, deadline=deadline, sender=request.user, recipient=case.application.applicant)
             case.requests = [*case.requests, {"id": str(item.id), "subject": subject, "deadline": str(deadline) if deadline else None, "status": item.status}]
-            case.status = FinanceInstitutionStatus.ADDITIONAL_INFORMATION
+            case.status = FinanceInstitutionStatus.INFORMATION_REQUIRED
         elif action == "respond_request":
             item = get_object_or_404(FinanceCaseRequest, pk=request.data.get("requestId"), case=case, recipient=request.user, status=FinanceCaseRequest.Status.PENDING)
             item.response = str(request.data.get("response", "")).strip()
@@ -674,7 +676,11 @@ class FinanceComplianceCaseView(APIView):
             if str(request.user.id) in {str(x) for x in case.recused_people}:
                 raise PermissionDenied("A conflicted reviewer cannot decide this case.")
             outcome = request.data.get("outcome")
-            if outcome not in FinanceInstitutionStatus.values or outcome in {FinanceInstitutionStatus.DRAFT, FinanceInstitutionStatus.SUBMITTED, FinanceInstitutionStatus.UNDER_REVIEW}:
+            if outcome not in FinanceInstitutionStatus.values or outcome in {
+                FinanceInstitutionStatus.DRAFT, FinanceInstitutionStatus.SUBMITTED,
+                FinanceInstitutionStatus.PRELIMINARY, FinanceInstitutionStatus.DETAILED,
+                FinanceInstitutionStatus.INFORMATION_REQUIRED,
+            }:
                 raise ValidationError({"outcome": "Choose a valid final institution status."})
             approved_capital = Decimal(str(request.data["approvedCapital"])) if request.data.get("approvedCapital") not in (None, "") else None
             if approved_capital is not None and approved_capital < 0:
@@ -789,9 +795,17 @@ ASSESSMENT_ROLE = {
 FINANCE_INSTRUMENTS = ["Trade finance", "Purchase order financing", "Working capital financing", "Inventory financing", "Receivables financing", "Equipment financing", "Supply chain financing", "Project financing", "Structured commodity finance", "Guarantees", "Eligible investment instruments"]
 
 
+def finance_institution_pk(institution_id):
+    institution = FinanceInstitution.objects.filter(pk=institution_id).first()
+    if institution:
+        return institution.pk
+    return get_object_or_404(FinanceInstitution, organisation_id=institution_id).pk
+
+
 def finance_member_for(user, institution_id, action="view"):
     if user.is_staff or user.is_superuser:
         return None
+    institution_id = finance_institution_pk(institution_id)
     membership = FinanceInstitutionMember.objects.select_related("institution", "membership").filter(
         user=user, institution_id=institution_id, status=FinanceInstitutionMember.Status.APPROVED,
         membership__is_active=True,
@@ -818,12 +832,16 @@ class FinanceInstitutionInvitationsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, institution_id):
+        institution_id = finance_institution_pk(institution_id)
         finance_member_for(request.user, institution_id, "view")
         invitations = FinanceInstitutionInvitation.objects.filter(institution_id=institution_id)
         return Response([{"id": str(i.id), "email": i.email, "role": i.role, "status": i.status, "expiresAt": i.expires_at} for i in invitations])
 
     def post(self, request, institution_id):
+        institution_id = finance_institution_pk(institution_id)
         member = finance_member_for(request.user, institution_id, "invite")
+        if member is None:
+            raise PermissionDenied("Institution invitations must be managed by an approved institution member.")
         email = str(request.data.get("email", "")).strip().casefold()
         role = request.data.get("role")
         if not email or role not in FinanceInstitutionRole.values:
@@ -874,6 +892,7 @@ class FinanceMembershipRequestView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, institution_id):
+        institution_id = finance_institution_pk(institution_id)
         if FinanceInstitutionMember.objects.filter(user=request.user).exists():
             raise ValidationError({"membership": "A person cannot hold memberships in two finance institutions."})
         role = request.data.get("role")
@@ -919,12 +938,16 @@ class FinanceAuthorityProposalView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, institution_id):
+        institution_id = finance_institution_pk(institution_id)
         finance_member_for(request.user, institution_id, "view")
         rows = FinanceAuthorityProposal.objects.filter(institution_id=institution_id).select_related("recipient", "recipient__user")
         return Response([{"id": str(p.id), "userId": str(p.recipient.user_id), "role": p.recipient.role, "amount": str(p.amount), "expiresAt": p.expires_at, "reason": p.reason, "status": p.status} for p in rows])
 
     def post(self, request, institution_id):
+        institution_id = finance_institution_pk(institution_id)
         proposer = finance_member_for(request.user, institution_id, "profile_edit")
+        if proposer is None:
+            raise PermissionDenied("Authority must be proposed by an approved institution member.")
         recipient = get_object_or_404(FinanceInstitutionMember, institution_id=institution_id, user_id=request.data.get("userId"), status=FinanceInstitutionMember.Status.APPROVED)
         if recipient.user_id == request.user.id:
             raise PermissionDenied("You cannot propose authority for yourself.")
@@ -972,16 +995,23 @@ class FinanceProductView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, institution_id):
+        institution_id = finance_institution_pk(institution_id)
         finance_member_for(request.user, institution_id, "view")
         products = FinanceProduct.objects.filter(institution_id=institution_id)
         return Response([self.serialize(p) for p in products])
 
     def post(self, request, institution_id):
+        institution_id = finance_institution_pk(institution_id)
         member = finance_member_for(request.user, institution_id, "product_propose")
+        if member is None:
+            raise PermissionDenied("Products must be managed by an approved institution member.")
         return self._save(request, institution_id, None, member)
 
     def patch(self, request, institution_id, product_id):
+        institution_id = finance_institution_pk(institution_id)
         member = finance_member_for(request.user, institution_id, "product_propose")
+        if member is None:
+            raise PermissionDenied("Products must be managed by an approved institution member.")
         product = get_object_or_404(FinanceProduct, pk=product_id, institution_id=institution_id)
         return self._save(request, institution_id, product, member)
 
@@ -1073,6 +1103,8 @@ class FinanceTransactionsView(APIView):
 
     def get(self, request, transaction_id=None):
         institution_id = request.query_params.get("institutionId")
+        if institution_id:
+            institution_id = finance_institution_pk(institution_id)
         if not request.user.is_staff and not request.user.is_superuser:
             if not institution_id:
                 raise ValidationError({"institutionId": "Choose the institution workspace."})
@@ -1168,6 +1200,8 @@ class FinanceTransactionActionView(APIView):
             raise PermissionDenied("Transaction actions must be performed by an authorised finance institution member.")
         tx = get_object_or_404(FinanceTransaction.objects.select_for_update(), pk=transaction_id)
         institution_id = request.data.get("institutionId")
+        if institution_id:
+            institution_id = finance_institution_pk(institution_id)
         member = finance_member_for(request.user, institution_id, action if action in FINANCE_ACTION_ROLES else "view")
         if request.user.id in (tx.institution_applications.filter(institution_id=institution_id).values_list("conflicted_users", flat=True) if institution_id else []):
             raise PermissionDenied("You recused yourself from this application.")
@@ -1534,6 +1568,7 @@ class FinanceProductDetailView(FinanceProductView):
 
     @extend_schema(operation_id="finance_product_retrieve")
     def get(self, request, institution_id, product_id):
+        institution_id = finance_institution_pk(institution_id)
         finance_member_for(request.user, institution_id, "view")
         product = get_object_or_404(FinanceProduct, pk=product_id, institution_id=institution_id)
         return Response(FinanceProductView.serialize(product))
