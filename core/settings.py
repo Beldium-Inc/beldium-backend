@@ -158,6 +158,7 @@ INSTALLED_APPS = [
     "marketplace",
     "quality",
     "finance",
+    "insurance",
     "ecosystem",
     "careers",
     "vault",
