@@ -82,7 +82,8 @@ class OnboardingOptionsView(APIView):
             dashboards = dashboards.filter(key=only)
         payload = []
         for dashboard in dashboards:
-            options = [option for option in dashboard.options.all() if option.enabled and (not sector_site or option.key in {"register", "join"})]
+            allowed_site_options = {"register", "join", "professional"} if sector_site == "insurance" else {"register", "join"}
+            options = [option for option in dashboard.options.all() if option.enabled and (not sector_site or option.key in allowed_site_options)]
             if sector_site == "export":
                 for option in options:
                     option.label = "Register an exporting organisation" if option.key == "register" else "Join your organisation's export team"
@@ -118,9 +119,9 @@ class OnboardingMeView(APIView):
         if (
             payload["dashboard"] == "applicant"
             and payload["membership_status"] == "active"
-            and payload.get("organisation", {}).get("verification_status") == "verified"
+            and (sector in {"insurance", "finance"} or payload.get("organisation", {}).get("verification_status") == "verified")
         ):
-            payload["dashboard"] = {"export": "exporter", "processing": "processor", "warehousing": "operator"}.get(sector, "applicant")
+            payload["dashboard"] = {"export": "exporter", "processing": "processor", "warehousing": "operator", "insurance": "operator", "finance": "operator"}.get(sector, "applicant")
         return Response(payload)
 
 

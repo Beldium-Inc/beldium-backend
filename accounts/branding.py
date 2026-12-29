@@ -18,6 +18,7 @@ BRANDS = {
     "logistics": "Beldium Logistics Compliance",
     "marketplace": "Beldium Marketplace Compliance",
     "finance": "Beldium Finance Compliance",
+    "insurance": "Beldium Insurance Compliance",
 }
 OPERATOR_BRANDS = {
     "mining": "Beldium Mining", "logistics": "Beldium Logistics",
@@ -25,6 +26,7 @@ OPERATOR_BRANDS = {
     "processing": "Beldium Processing",
     "warehousing": "Beldium Warehousing",
     "marketplace": "Beldium Marketplace",
+    "insurance": "Beldium Insurance",
 }
 # Used when no sector is known yet, for example a verification code sent
 # before the person has chosen or joined anything. Never guesses a sector.
@@ -60,6 +62,7 @@ def brand_for_user(user):
         OrganisationType.MINING_COMPANY, OrganisationType.LOGISTICS_COMPANY,
         OrganisationType.PROCESSING_COMPANY, OrganisationType.WAREHOUSE_OPERATOR,
         OrganisationType.EXPORTER, OrganisationType.MARKET_PARTICIPANT,
+        OrganisationType.INSURANCE_INSTITUTION,
     }
     if getattr(user, "portal", "") in {"miner", "logistics"}:
         return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
@@ -98,6 +101,8 @@ def sector_portal_url(sector):
         return settings.QUALITY_PORTAL_URL
     if sector == "finance" and getattr(settings, "FINANCE_PORTAL_URL", ""):
         return settings.FINANCE_PORTAL_URL
+    if sector == "insurance" and getattr(settings, "INSURANCE_PORTAL_URL", ""):
+        return settings.INSURANCE_PORTAL_URL
     return settings.FRONTEND_URL
 
 
