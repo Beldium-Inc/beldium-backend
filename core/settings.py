@@ -124,6 +124,7 @@ PROCESSING_PORTAL_URL = config("PROCESSING_PORTAL_URL", default="https://process
 WAREHOUSING_PORTAL_URL = config("WAREHOUSING_PORTAL_URL", default="https://warehousing.beldium.com" if DEPLOYED else "http://warehousing.localhost:8080")
 INSURANCE_PORTAL_URL = config("INSURANCE_PORTAL_URL", default="https://insurance.beldium.com" if DEPLOYED else "http://insurance.localhost:8080")
 MANUFACTURING_PORTAL_URL = config("MANUFACTURING_PORTAL_URL", default="https://manufacturing.beldium.com" if DEPLOYED else "http://manufacturing.localhost:8080")
+MANUFACTURING_INTEGRATION_SECRET = config("MANUFACTURING_INTEGRATION_SECRET", default=SECRET_KEY)
 
 if DEPLOYED:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
@@ -161,6 +162,7 @@ INSTALLED_APPS = [
     "finance",
     "insurance",
     "manufacturing",
+    "manufacturing_hub",
     "ecosystem",
     "careers",
     "vault",

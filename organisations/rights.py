@@ -73,6 +73,8 @@ def dashboard_for(organisation):
         return "regulator"
     if organisation.organisation_type in PARTNER_TYPES:
         return "partner"
+    if organisation.organisation_type == OrganisationType.MANUFACTURING_INSTITUTION or hasattr(organisation, "manufacturing_hub_profile"):
+        return "operator"
     return "applicant"
 
 
@@ -92,6 +94,11 @@ def organisation_matches(organisation, sector):
     sector (an older partner, or an older regulator with no grants), and
     False otherwise. Exact matches win over maybes when picking one.
     """
+    if sector == "manufacturing" and (
+        organisation.organisation_type == OrganisationType.MANUFACTURING_INSTITUTION
+        or hasattr(organisation, "manufacturing_hub_profile")
+    ):
+        return True
     own_sector = SECTOR_FOR_TYPE.get(organisation.organisation_type)
     if own_sector:
         return own_sector == sector
@@ -112,6 +119,8 @@ def organisation_matches(organisation, sector):
 def organisation_sector(organisation):
     """The one sector an organisation belongs to, or "" when it records none
     (an older partner, or a regulator, which can hold several)."""
+    if organisation.organisation_type == OrganisationType.MANUFACTURING_INSTITUTION or hasattr(organisation, "manufacturing_hub_profile"):
+        return "manufacturing"
     own_sector = SECTOR_FOR_TYPE.get(organisation.organisation_type)
     if own_sector:
         return own_sector
