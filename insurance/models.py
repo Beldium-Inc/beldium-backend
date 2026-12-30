@@ -342,6 +342,8 @@ class InsuranceReviewerAppointment(TimeStampedModel):
     role = models.CharField(max_length=60)
     status = models.CharField(max_length=20, default="Active", db_index=True)
     invited_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="insurance_reviewer_appointments_created")
+    scope_all_cases = models.BooleanField(default=False)
+    case_ids = models.JSONField(default=list, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["reviewer", "role"], name="unique_insurance_reviewer_role")]

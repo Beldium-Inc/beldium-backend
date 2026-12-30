@@ -6,6 +6,8 @@ from rest_framework import status
 from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
 from drf_spectacular.utils import extend_schema
 from rest_framework.exceptions import PermissionDenied
+from common.exceptions import AppError
+from accounts import mfa
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction, models
@@ -67,6 +69,43 @@ def insurance_member_for(user, institution_id, action="view"):
 def insurance_audit(actor, action, record, institution=None, detail=None):
     return InsuranceAuditEvent.objects.create(actor=actor, institution=institution, action=action,
         record_type=record.__class__.__name__, record_id=str(record.pk), detail=detail or {})
+
+
+INSURANCE_REVIEWER_ROLES = {
+    "intake": "Insurance Compliance Intake Officer",
+    "reviewer": "Insurance Compliance Reviewer",
+    "senior": "Senior Insurance Compliance Approver",
+    "appeals": "Insurance Appeals Officer",
+    "auditor": "Insurance Compliance Auditor",
+}
+
+
+def _active_insurance_appointments(user, role=None):
+    qs = InsuranceReviewerAppointment.objects.filter(reviewer=user, status="Active")
+    return qs.filter(role=role) if role else qs
+
+
+def _insurance_case_in_scope(user, case, roles=None):
+    if user.is_staff or user.is_superuser:
+        return True
+    appointments = _active_insurance_appointments(user)
+    if roles:
+        appointments = appointments.filter(role__in=roles)
+    for appointment in appointments:
+        if appointment.scope_all_cases or str(case.pk) in (appointment.case_ids or []):
+            return True
+    return False
+
+
+def _insurance_step_up_error(user, code):
+    device = mfa.confirmed_device(user)
+    if device is None:
+        return Response({"detail": "Set up two-step sign-in before making this decision."}, status=403)
+    try:
+        mfa.verify(device, code)
+    except AppError as exc:
+        return Response({"detail": exc.message, "code": exc.code}, status=exc.status_code)
+    return None
 
 
 class InsuranceCatalogueView(APIView):
@@ -235,6 +274,18 @@ class InsuranceApplicationView(APIView):
         data = request.data.get("data", {})
         if not isinstance(data, dict):
             raise serializers.ValidationError({"data": "Provide step data as an object."})
+        identity_steps = (
+            {"classification": 2, "legalName": 3, "registration": 3, "incorporationCountry": 3}
+            if pathway == "institution" else
+            {"profession": 1, "full_legal_name": 2, "professional_qualification": 2, "professional_registration": 2}
+        )
+        for field, owner_step in identity_steps.items():
+            if field not in data:
+                continue
+            old, new = app.values.get(field), data[field]
+            normalise = lambda value: " ".join(str(value or "").split()).casefold()
+            if normalise(old) != normalise(new) and step != owner_step:
+                raise serializers.ValidationError({field: "This identity field can only be changed in its application step."})
         if step == 11 and pathway == "institution" or step == 5 and pathway == "professional":
             declarations = request.data.get("declarations", app.declarations)
             if not isinstance(declarations, list) or len(declarations) != 8 or not all(value is True for value in declarations):
@@ -673,24 +724,25 @@ class InsuranceComplianceCaseView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, case_id=None):
-        appointment = InsuranceReviewerAppointment.objects.filter(reviewer=request.user, status="Active").first()
-        if not (request.user.is_staff or request.user.is_superuser or appointment):
+        if not (request.user.is_staff or request.user.is_superuser or _active_insurance_appointments(request.user).exists()):
             raise PermissionDenied("Insurance compliance access requires an active reviewer appointment.")
         cases = InsuranceComplianceCase.objects.select_related("application", "application__institution")
-        if not request.user.is_staff and not request.user.is_superuser:
-            cases = cases.filter(assigned_reviewer=request.user)
         if case_id:
             case = get_object_or_404(cases, pk=case_id)
+            if not _insurance_case_in_scope(request.user, case):
+                raise PermissionDenied("This case is outside your appointment scope.")
             return Response({"id": str(case.id), "applicationId": str(case.application_id), "status": case.status, "riskRating": case.risk_rating,
                              "conflicts": case.conflicts, "evidenceReviews": case.evidence_reviews, "assessments": case.assessments, "requests": case.requests, "decision": case.decision, "audit": case.audit})
+        if not request.user.is_staff and not request.user.is_superuser:
+            cases = [case for case in cases if _insurance_case_in_scope(request.user, case)]
         return Response([{"id": str(c.id), "applicationId": str(c.application_id), "status": c.status, "riskRating": c.risk_rating,
                           "conflicts": c.conflicts, "assessments": c.assessments, "requests": c.requests, "decision": c.decision} for c in cases])
 
     @transaction.atomic
     def post(self, request, case_id=None):
-        if not (request.user.is_staff or request.user.is_superuser or InsuranceReviewerAppointment.objects.filter(reviewer=request.user, status="Active").exists()):
-            raise PermissionDenied("Insurance compliance access requires an active reviewer appointment.")
         if case_id is None:
+            if not (request.user.is_staff or request.user.is_superuser):
+                raise PermissionDenied("Only Beldium staff can open a compliance case.")
             application_id = request.data.get("applicationId")
             app = get_object_or_404(InsuranceApplication, pk=application_id, status__in=[InsuranceApplicationStatus.SUBMITTED, InsuranceApplicationStatus.INTAKE])
             case, created = InsuranceComplianceCase.objects.get_or_create(application=app)
@@ -701,11 +753,18 @@ class InsuranceComplianceCaseView(APIView):
         case = get_object_or_404(InsuranceComplianceCase.objects.select_for_update().select_related("application__institution"), pk=case_id)
         action = request.data.get("action")
         if action == "assign":
+            if not (request.user.is_staff or request.user.is_superuser):
+                raise PermissionDenied("Only Beldium staff can assign a case.")
             reviewer_id = request.data.get("reviewerId")
-            if not InsuranceReviewerAppointment.objects.filter(reviewer_id=reviewer_id, status="Active").exists():
-                raise serializers.ValidationError({"reviewerId": "Choose an actively appointed reviewer."})
+            appointment = InsuranceReviewerAppointment.objects.filter(
+                reviewer_id=reviewer_id, status="Active", role__in=[INSURANCE_REVIEWER_ROLES["intake"], INSURANCE_REVIEWER_ROLES["reviewer"]],
+            ).first()
+            if not appointment or not _insurance_case_in_scope(appointment.reviewer, case):
+                raise serializers.ValidationError({"reviewerId": "Choose an active, scoped intake officer or compliance reviewer."})
             case.assigned_reviewer_id, case.status = reviewer_id, "Assessment in progress"
         elif action == "conflict":
+            if not _insurance_case_in_scope(request.user, case, [INSURANCE_REVIEWER_ROLES["reviewer"]]) or case.assigned_reviewer_id != request.user.id:
+                raise PermissionDenied("Only the scoped assigned reviewer can record a conflict.")
             conflict = {"reviewerId": str(request.user.id), "reason": str(request.data.get("reason", "")).strip(), "createdAt": timezone.now().isoformat()}
             if not conflict["reason"]:
                 raise serializers.ValidationError({"reason": "Provide the conflict reason."})
@@ -713,16 +772,28 @@ class InsuranceComplianceCaseView(APIView):
             if case.assigned_reviewer_id == request.user.id:
                 case.assigned_reviewer = None
         elif action == "evidence_review":
+            if not _insurance_case_in_scope(request.user, case, [INSURANCE_REVIEWER_ROLES["reviewer"]]) or case.assigned_reviewer_id != request.user.id:
+                raise PermissionDenied("Only the scoped assigned reviewer can review evidence.")
+            if any(x.get("reviewerId") == str(request.user.id) for x in case.conflicts):
+                raise PermissionDenied("A conflicted reviewer cannot review this case.")
             item = {"documentId": str(request.data.get("documentId", "")), "status": request.data.get("status"), "note": request.data.get("note", ""), "reviewerId": str(request.user.id)}
             if item["status"] not in {"Verified", "Additional information required", "Discrepancy identified", "Rejected"}:
                 raise serializers.ValidationError({"status": "Choose a supported evidence review outcome."})
             case.evidence_reviews = [*case.evidence_reviews, item]
         elif action == "assessment":
+            if not _insurance_case_in_scope(request.user, case, [INSURANCE_REVIEWER_ROLES["reviewer"]]) or case.assigned_reviewer_id != request.user.id:
+                raise PermissionDenied("Only the scoped assigned reviewer can assess this case.")
+            if any(x.get("reviewerId") == str(request.user.id) for x in case.conflicts):
+                raise PermissionDenied("A conflicted reviewer cannot assess this case.")
             item = {"type": request.data.get("type"), "result": request.data.get("result"), "rating": request.data.get("rating"), "note": request.data.get("note", ""), "reviewerId": str(request.user.id)}
             if not item["type"] or not item["result"]:
                 raise serializers.ValidationError({"assessment": "Provide the assessment type and result."})
             case.assessments = [*case.assessments, item]
         elif action == "request":
+            if not _insurance_case_in_scope(request.user, case, [INSURANCE_REVIEWER_ROLES["reviewer"]]) or case.assigned_reviewer_id != request.user.id:
+                raise PermissionDenied("Only the scoped assigned reviewer can request information.")
+            if any(x.get("reviewerId") == str(request.user.id) for x in case.conflicts):
+                raise PermissionDenied("A conflicted reviewer cannot act on this case.")
             item = {"id": secrets.token_hex(10), "subject": request.data.get("subject"), "detail": request.data.get("detail"), "deadline": request.data.get("deadline"), "status": "Pending", "createdBy": str(request.user.id)}
             if not item["subject"] or not item["detail"]:
                 raise serializers.ValidationError({"request": "Provide a subject and detail."})
@@ -731,12 +802,23 @@ class InsuranceComplianceCaseView(APIView):
             case.application.status = InsuranceApplicationStatus.INFORMATION
             case.application.save(update_fields=["status", "updated_at"])
         elif action == "appeal_decision":
-            if case.assigned_reviewer_id != request.user.id or any(x.get("reviewerId") == str(request.user.id) for x in case.conflicts):
-                raise PermissionDenied("Only the assigned, non-conflicted reviewer can decide an appeal.")
+            if not _insurance_case_in_scope(request.user, case, [INSURANCE_REVIEWER_ROLES["appeals"]]):
+                raise PermissionDenied("An appeal must be decided by an appointed, scoped appeals officer.")
+            previous_decider = str(case.decision.get("decidedBy", ""))
+            prior_reviewers = {str(case.assigned_reviewer_id or ""), previous_decider}
+            prior_reviewers.update(str(x.get("reviewerId", "")) for x in case.evidence_reviews)
+            prior_reviewers.update(str(x.get("reviewerId", "")) for x in case.assessments)
+            if str(request.user.id) in prior_reviewers or any(x.get("reviewerId") == str(request.user.id) for x in case.conflicts):
+                raise PermissionDenied("An appeal must be decided by someone who did not review or decide the original case.")
             appeal = get_object_or_404(InsuranceComplianceAppeal, pk=request.data.get("appealId"), application=case.application, status="Submitted")
             outcome = request.data.get("outcome")
             if outcome not in {"Upheld", "Overturned", "Remanded"}:
                 raise serializers.ValidationError({"outcome": "Choose Upheld, Overturned or Remanded."})
+            if not str(request.data.get("reason", "")).strip():
+                raise serializers.ValidationError({"reason": "Provide the appeal decision reason."})
+            step_up_error = _insurance_step_up_error(request.user, request.data.get("mfaCode"))
+            if step_up_error:
+                return step_up_error
             appeal.status, appeal.decided_by = outcome, request.user
             appeal.outcome = {"decision": outcome, "reason": request.data.get("reason", ""), "decidedAt": timezone.now().isoformat()}
             appeal.save(update_fields=["status", "decided_by", "outcome", "updated_at"])
@@ -754,16 +836,25 @@ class InsuranceComplianceCaseView(APIView):
                     if profile:
                         profile.status = InsuranceProfessionalProfile.Status.APPROVED if new_status == InsuranceApplicationStatus.APPROVED else InsuranceProfessionalProfile.Status.UNDER_REVIEW
                         profile.save(update_fields=["status", "updated_at"])
-            case.decision = {**case.decision, "appealId": str(appeal.id), "appealOutcome": outcome}
+            case.decision = {**case.decision, "appealId": str(appeal.id), "appealOutcome": outcome,
+                             "appealDecidedBy": str(request.user.id), "appealReason": str(request.data.get("reason", "")).strip()}
         elif action == "decision":
-            if case.assigned_reviewer_id != request.user.id:
-                raise PermissionDenied("Only the assigned reviewer can record a decision.")
-            if case.conflicts and any(x.get("reviewerId") == str(request.user.id) for x in case.conflicts):
-                raise PermissionDenied("A conflicted reviewer cannot decide this application.")
+            if not _insurance_case_in_scope(request.user, case, [INSURANCE_REVIEWER_ROLES["senior"]]):
+                raise PermissionDenied("Only a scoped Senior Insurance Compliance Approver can decide this application.")
+            prior_reviewers = {str(case.assigned_reviewer_id or "")}
+            prior_reviewers.update(str(x.get("reviewerId", "")) for x in case.evidence_reviews)
+            prior_reviewers.update(str(x.get("reviewerId", "")) for x in case.assessments)
+            if str(request.user.id) in prior_reviewers or any(x.get("reviewerId") == str(request.user.id) for x in case.conflicts):
+                raise PermissionDenied("The final approver must be independent of the assigned and reviewing officers.")
             outcome = request.data.get("outcome")
             if outcome not in {"Approved", "Conditionally approved", "Restricted", "Rejected"}:
                 raise serializers.ValidationError({"outcome": "Choose a final decision outcome."})
-            case.decision = {"outcome": outcome, "reason": request.data.get("reason", ""), "decidedBy": str(request.user.id), "decidedAt": timezone.now().isoformat()}
+            if not str(request.data.get("reason", "")).strip():
+                raise serializers.ValidationError({"reason": "Provide the decision reason."})
+            step_up_error = _insurance_step_up_error(request.user, request.data.get("mfaCode"))
+            if step_up_error:
+                return step_up_error
+            case.decision = {"outcome": outcome, "reason": str(request.data.get("reason", "")).strip(), "decidedBy": str(request.user.id), "decidedAt": timezone.now().isoformat()}
             case.status = outcome
             case.application.status = {"Approved": InsuranceApplicationStatus.APPROVED, "Conditionally approved": InsuranceApplicationStatus.CONDITIONAL, "Restricted": InsuranceApplicationStatus.RESTRICTED, "Rejected": InsuranceApplicationStatus.REJECTED}[outcome]
             case.application.save(update_fields=["status", "updated_at"])
@@ -792,12 +883,24 @@ class InsuranceReviewerAppointmentView(APIView):
         reviewer_id, role = request.data.get("reviewerId"), str(request.data.get("role", "")).strip()
         if not reviewer_id or not role:
             raise serializers.ValidationError({"appointment": "Provide a reviewer and reviewer role."})
+        if role not in INSURANCE_REVIEWER_ROLES.values():
+            raise serializers.ValidationError({"role": "Choose a supported insurance compliance reviewer role."})
+        scope_all = request.data.get("scopeAllCases", False)
+        case_ids = request.data.get("caseIds", [])
+        if not isinstance(scope_all, bool) or not isinstance(case_ids, list):
+            raise serializers.ValidationError({"scope": "Provide scopeAllCases as a boolean and caseIds as a list."})
+        valid_ids = {str(value) for value in InsuranceComplianceCase.objects.filter(pk__in=case_ids).values_list("pk", flat=True)}
+        if len(valid_ids) != len(set(map(str, case_ids))):
+            raise serializers.ValidationError({"caseIds": "Every scoped case must exist."})
+        if not scope_all and not valid_ids:
+            raise serializers.ValidationError({"scope": "Choose all cases or at least one case for this appointment."})
         appointment, created = InsuranceReviewerAppointment.objects.update_or_create(
             reviewer_id=reviewer_id, role=role,
-            defaults={"status": "Active", "invited_by": request.user},
+            defaults={"status": "Active", "invited_by": request.user, "scope_all_cases": scope_all, "case_ids": sorted(valid_ids)},
         )
         insurance_audit(request.user, "reviewer.appointed", appointment, detail={"role": role})
-        return Response({"id": str(appointment.id), "reviewerId": str(appointment.reviewer_id), "role": role, "status": appointment.status}, status=201 if created else 200)
+        return Response({"id": str(appointment.id), "reviewerId": str(appointment.reviewer_id), "role": role, "status": appointment.status,
+                         "scopeAllCases": appointment.scope_all_cases, "caseIds": appointment.case_ids}, status=201 if created else 200)
 
 
 class InsurancePremiumView(APIView):

@@ -4,11 +4,14 @@ from decimal import Decimal
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
+from accounts import totp
+from accounts.models import AuthenticatorDevice
 from accounts.models import User
 from insurance.models import (
-    InsuranceClaim, InsuranceClaimPayment, InsuranceFamily, InsuranceInstitutionMember,
+    InsuranceApplication, InsuranceApplicationStatus, InsuranceClaim, InsuranceClaimPayment,
+    InsuranceComplianceAppeal, InsuranceComplianceCase, InsuranceFamily, InsuranceInstitutionMember,
     InsuranceInstitutionProfile, InsuranceOpportunity, InsurancePolicy, InsurancePremiumRecord,
-    InsuranceQuote, InsuranceRole,
+    InsuranceQuote, InsuranceRole, InsuranceReviewerAppointment,
 )
 from organisations.models import Organisation
 
@@ -68,3 +71,109 @@ class InsuranceServicingTests(APITestCase):
         self.assertEqual(claim.status, InsuranceClaim.Status.SETTLED)
         self.assertEqual(claim.reserve, Decimal("0.00"))
         self.assertEqual(InsuranceClaimPayment.objects.filter(claim=claim).count(), 1)
+
+
+class InsuranceComplianceReviewTests(APITestCase):
+    def setUp(self):
+        self.staff = User.objects.create_user("staff-review@example.com", "Password-2026!", is_staff=True)
+        self.applicant = User.objects.create_user("applicant-review@example.com", "Password-2026!")
+        self.reviewer = User.objects.create_user("reviewer@example.com", "Password-2026!")
+        self.other_reviewer = User.objects.create_user("other-reviewer@example.com", "Password-2026!")
+        self.senior = User.objects.create_user("senior@example.com", "Password-2026!")
+        self.appeals = User.objects.create_user("appeals@example.com", "Password-2026!")
+        self.outsider = User.objects.create_user("outsider@example.com", "Password-2026!")
+        self.application = InsuranceApplication.objects.create(
+            applicant=self.applicant, pathway=InsuranceApplication.Pathway.INSTITUTION,
+            status=InsuranceApplicationStatus.INTAKE,
+        )
+        self.case = InsuranceComplianceCase.objects.create(application=self.application, assigned_reviewer=self.reviewer)
+        self.other_application = InsuranceApplication.objects.create(
+            applicant=self.outsider, pathway=InsuranceApplication.Pathway.INSTITUTION,
+            status=InsuranceApplicationStatus.INTAKE,
+        )
+        self.other_case = InsuranceComplianceCase.objects.create(application=self.other_application)
+        self.appoint(self.reviewer, "Insurance Compliance Reviewer", [self.case])
+        self.appoint(self.other_reviewer, "Insurance Compliance Reviewer", [self.other_case])
+        self.appoint(self.senior, "Senior Insurance Compliance Approver", [self.case])
+        self.appoint(self.appeals, "Insurance Appeals Officer", [self.case])
+
+    def appoint(self, user, role, cases):
+        return InsuranceReviewerAppointment.objects.create(
+            reviewer=user, role=role, invited_by=self.staff,
+            scope_all_cases=False, case_ids=[str(case.pk) for case in cases],
+        )
+
+    def enable_mfa(self, user):
+        return AuthenticatorDevice.objects.create(
+            user=user, secret=totp.generate_secret(), confirmed_at=timezone.now(),
+        )
+
+    def code(self, device):
+        return totp.code_at_step(device.secret, totp.current_step() + 1)
+
+    def case_url(self, case=None):
+        return f"/api/v1/insurance/compliance/cases/{(case or self.case).id}/"
+
+    def test_case_scope_hides_other_cases_and_reviewer_cannot_self_assign(self):
+        self.client.force_authenticate(self.reviewer)
+        listing = self.client.get("/api/v1/insurance/compliance/cases/")
+        self.assertEqual([item["id"] for item in listing.data], [str(self.case.id)])
+        self.assertEqual(self.client.get(self.case_url(self.other_case)).status_code, 403)
+        response = self.client.post(self.case_url(), {"action": "assign", "reviewerId": str(self.reviewer.id)}, format="json")
+        self.assertEqual(response.status_code, 403)
+
+    def test_assigned_reviewer_cannot_make_final_decision_and_scoped_senior_can(self):
+        self.client.force_authenticate(self.reviewer)
+        refused = self.client.post(self.case_url(), {"action": "decision", "outcome": "Approved", "reason": "reviewed"}, format="json")
+        self.assertEqual(refused.status_code, 403)
+
+        device = self.enable_mfa(self.senior)
+        self.client.force_authenticate(self.senior)
+        response = self.client.post(self.case_url(), {
+            "action": "decision", "outcome": "Approved", "reason": "Independent review complete.", "mfaCode": self.code(device),
+        }, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["decision"]["decidedBy"], str(self.senior.id))
+
+    def test_appeal_requires_a_different_scoped_officer_and_mfa(self):
+        self.case.decision = {"outcome": "Rejected", "decidedBy": str(self.senior.id)}
+        self.case.save(update_fields=["decision", "updated_at"])
+        appeal = InsuranceComplianceAppeal.objects.create(
+            application=self.application, appellant=self.applicant, reason="Please reconsider.",
+        )
+        payload = {"action": "appeal_decision", "appealId": str(appeal.id), "outcome": "Upheld", "reason": "Evidence confirms the original decision."}
+        self.client.force_authenticate(self.senior)
+        self.assertEqual(self.client.post(self.case_url(), {**payload, "mfaCode": "000000"}, format="json").status_code, 403)
+
+        device = self.enable_mfa(self.appeals)
+        self.client.force_authenticate(self.appeals)
+        response = self.client.post(self.case_url(), {**payload, "mfaCode": self.code(device)}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        appeal.refresh_from_db()
+        self.assertEqual(appeal.decided_by_id, self.appeals.id)
+
+    def test_wrong_final_decision_codes_persist_and_lock_out(self):
+        self.enable_mfa(self.senior)
+        self.client.force_authenticate(self.senior)
+        payload = {"action": "decision", "outcome": "Approved", "reason": "Independent decision.", "mfaCode": "000000"}
+        statuses = [self.client.post(self.case_url(), payload, format="json").status_code for _ in range(5)]
+        self.assertEqual(statuses, [400, 400, 400, 400, 400])
+        device = AuthenticatorDevice.objects.get(user=self.senior)
+        self.assertIsNotNone(device.locked_until)
+        self.assertEqual(device.failed_attempts, 0)
+        locked = self.client.post(self.case_url(), payload, format="json")
+        self.assertEqual(locked.status_code, 429)
+
+    def test_later_application_step_cannot_replace_identity(self):
+        identity_user = User.objects.create_user("identity-review@example.com", "Password-2026!")
+        app = InsuranceApplication.objects.create(
+            applicant=identity_user, pathway=InsuranceApplication.Pathway.INSTITUTION,
+            values={"classification": "General insurance company", "legalName": "Original Insurance Ltd", "registration": "REG-1", "incorporationCountry": "Nigeria"},
+        )
+        self.client.force_authenticate(identity_user)
+        response = self.client.patch("/api/v1/insurance/applications/current/", {
+            "step": 8, "data": {"legalName": "Changed Insurance Ltd"},
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        app.refresh_from_db()
+        self.assertEqual(app.values["legalName"], "Original Insurance Ltd")
