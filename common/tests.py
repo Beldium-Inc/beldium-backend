@@ -175,6 +175,7 @@ class DeployedSettingsTests(SimpleTestCase):
             "EMAIL_HOST_PASSWORD": "re_test",
             "AWS_STORAGE_BUCKET_NAME": "beldium-uploads",
             "NUM_PROXIES": "1",
+            "MANUFACTURING_INTEGRATION_SECRET": "manufacturing-test-secret",
             # Set explicitly so a developer's own .env can't leak in.
             "DEBUG": "false",
             **overrides,
