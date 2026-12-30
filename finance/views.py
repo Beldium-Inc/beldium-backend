@@ -1424,17 +1424,18 @@ class FinanceTransactionActionView(APIView):
                 return step_up_error
             if decision not in {"pay", "reject", "return", "approve_smaller"}:
                 raise ValidationError({"decision": "Choose pay, reject, return or approve_smaller."})
+            previously_approved = item.status == FinanceDisbursement.Status.APPROVED
             item.checker = request.user
-            item.status = {"pay": FinanceDisbursement.Status.PAID, "reject": FinanceDisbursement.Status.REJECTED, "return": FinanceDisbursement.Status.RETURNED, "approve_smaller": FinanceDisbursement.Status.APPROVED}[decision]
             if decision == "approve_smaller":
                 item.approved_amount = Decimal(str(request.data.get("approvedAmount", "0")))
                 if item.approved_amount <= 0 or item.approved_amount > item.amount:
                     raise ValidationError({"approvedAmount": "Choose a positive amount no greater than the request."})
-            elif decision == "pay" and item.status == FinanceDisbursement.Status.APPROVED:
+            elif decision == "pay" and previously_approved:
                 # Preserve the checker's smaller approval; payment settles that amount.
                 pass
             else:
                 item.approved_amount = item.amount if decision == "pay" else None
+            item.status = {"pay": FinanceDisbursement.Status.PAID, "reject": FinanceDisbursement.Status.REJECTED, "return": FinanceDisbursement.Status.RETURNED, "approve_smaller": FinanceDisbursement.Status.APPROVED}[decision]
             item.notes = request.data.get("notes", "")
             item.save(update_fields=["checker", "status", "approved_amount", "notes", "updated_at"])
             return Response({"id": str(item.id), "status": item.status})
