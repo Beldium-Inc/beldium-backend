@@ -457,6 +457,8 @@ class ManufacturingIntegrationEvent(TimeStampedModel):
     payload = models.JSONField(default=dict)
     signature = models.CharField(max_length=80, blank=True)
     delivery_status = models.CharField(max_length=30, default="pending")
+    delivery_attempts = models.PositiveSmallIntegerField(default=0)
+    last_delivery_attempt_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["created_at"]

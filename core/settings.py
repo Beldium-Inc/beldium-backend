@@ -34,6 +34,7 @@ REQUIRED_WHEN_DEPLOYED = (
     "EMAIL_HOST_PASSWORD",
     "AWS_STORAGE_BUCKET_NAME",
     "NUM_PROXIES",
+    "MANUFACTURING_INTEGRATION_SECRET",
 )
 if DEPLOYED:
     _missing = [name for name in REQUIRED_WHEN_DEPLOYED if not str(config(name, default="")).strip()]
@@ -124,11 +125,18 @@ PROCESSING_PORTAL_URL = config("PROCESSING_PORTAL_URL", default="https://process
 WAREHOUSING_PORTAL_URL = config("WAREHOUSING_PORTAL_URL", default="https://warehousing.beldium.com" if DEPLOYED else "http://warehousing.localhost:8080")
 INSURANCE_PORTAL_URL = config("INSURANCE_PORTAL_URL", default="https://insurance.beldium.com" if DEPLOYED else "http://insurance.localhost:8080")
 MANUFACTURING_PORTAL_URL = config("MANUFACTURING_PORTAL_URL", default="https://manufacturing.beldium.com" if DEPLOYED else "http://manufacturing.localhost:8080")
-MANUFACTURING_INTEGRATION_SECRET = config("MANUFACTURING_INTEGRATION_SECRET", default=SECRET_KEY)
+MANUFACTURING_INTEGRATION_SECRET = config(
+    "MANUFACTURING_INTEGRATION_SECRET", default="local-only-manufacturing-integration-secret",
+).strip()
 MANUFACTURING_HUB_INTEGRATION_URL = config(
     "MANUFACTURING_HUB_INTEGRATION_URL",
-    default=("https://api.beldium.com/api/v1/manufacturing/hub/integrations" if DEPLOYED
-             else "http://127.0.0.1:8000/api/v1/manufacturing/hub/integrations"),
+    default=(
+        "https://api-staging.beldium.com/api/v1/manufacturing/hub/integrations"
+        if ENVIRONMENT == "staging" else
+        "https://api.beldium.com/api/v1/manufacturing/hub/integrations"
+        if DEPLOYED else
+        "http://127.0.0.1:8000/api/v1/manufacturing/hub/integrations"
+    ),
 ).rstrip("/")
 
 if DEPLOYED:
@@ -553,6 +561,10 @@ CELERY_BEAT_SCHEDULE = {
     "retry-lifecycle-emails": {
         "task": "common.retry_lifecycle_emails",
         "schedule": 900.0,
+    },
+    "retry-manufacturing-integration-events": {
+        "task": "manufacturing.retry_integration_events",
+        "schedule": 60.0,
     },
     # Direct uploads that were started but never finished (QC-02).
     "clean-expired-uploads": {

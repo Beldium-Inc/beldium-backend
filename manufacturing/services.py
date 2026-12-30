@@ -111,6 +111,9 @@ def deliver_manufacturing_event(event_id):
     event = ManufacturingIntegrationEvent.objects.filter(event_id=event_id).first()
     if event is None:
         return False
+    event.delivery_attempts += 1
+    event.last_delivery_attempt_at = timezone.now()
+    event.save(update_fields=["delivery_attempts", "last_delivery_attempt_at", "updated_at"])
     base_url = getattr(settings, "MANUFACTURING_HUB_INTEGRATION_URL", "").rstrip("/")
     if not base_url:
         event.delivery_status = "failed"

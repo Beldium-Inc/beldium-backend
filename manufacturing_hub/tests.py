@@ -1,12 +1,15 @@
+from datetime import timedelta
 from unittest.mock import patch
 from urllib.parse import urlparse
 
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.models import User
 from manufacturing.models import ManufacturingApplication, ManufacturingIntegrationEvent
 from manufacturing.services import publish_hub_event
+from manufacturing.tasks import retry_integration_events
 from manufacturing_hub.models import HubDecision, ManufacturingInstitution
 from organisations.models import Organisation, OrganisationType
 
@@ -70,3 +73,30 @@ class ManufacturingHubComplianceEventTests(TestCase):
         event.refresh_from_db()
         self.assertEqual(event.delivery_status, "failed")
         self.assertEqual(event.payload["payload"]["value"], "Approved")
+
+    def test_failed_event_is_retried_and_marked_delivered(self):
+        with patch("manufacturing.services.urlopen", side_effect=OSError("Hub unavailable")):
+            with self.captureOnCommitCallbacks(execute=True):
+                event = publish_hub_event(
+                    "eligibility", self.application, self.actor,
+                    {"value": "Approved", "record": "MER-EVENT-3"},
+                )
+        event.refresh_from_db()
+        event.last_delivery_attempt_at = timezone.now() - timedelta(minutes=2)
+        event.save(update_fields=["last_delivery_attempt_at", "updated_at"])
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with patch("manufacturing.services.urlopen", return_value=Response()):
+            result = retry_integration_events.run()
+        event.refresh_from_db()
+        self.assertEqual(result, {"attempted": 1, "delivered": 1, "failed": 0})
+        self.assertEqual(event.delivery_status, "delivered")
+        self.assertEqual(event.delivery_attempts, 2)
