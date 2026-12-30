@@ -3,6 +3,7 @@ from datetime import date, timedelta
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -87,6 +88,52 @@ class ProfessionalApplicationMeView(APIView):
         )
         audit_action(request.user, "Sector entitlement application initiated", application.reference, "", application.status, reason)
         return Response({"id": str(application.id), "reference": application.reference, "status": application.status}, status=status.HTTP_201_CREATED)
+
+
+class ProfessionalBootstrapView(APIView):
+    """Let authenticated Beldium staff establish the first desk principals."""
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request):
+        if not (request.user.is_staff or request.user.is_superuser):
+            raise PermissionDenied("Only Beldium staff can bootstrap manufacturing desk principals.")
+        role = str(request.data.get("role", "")).strip()
+        if role not in {HEAD, APPROVER}:
+            raise ValidationError({"role": "Bootstrap is limited to the Head or Senior Manufacturing Compliance Approver."})
+        email = str(request.data.get("email", "")).strip().lower()
+        jurisdiction = str(request.data.get("jurisdiction", "")).strip()
+        if not email or not jurisdiction:
+            raise ValidationError("Provide the principal's email and jurisdiction.")
+        target = User.objects.filter(email__iexact=email, is_active=True).first()
+        if not target:
+            raise ValidationError({"email": "Choose an active Beldium user account."})
+        from accounts import mfa
+        if not mfa.is_enabled(target):
+            raise ValidationError({"email": "The principal must enable two-step sign-in before appointment."})
+        if ProfessionalEligibilityRecord.objects.filter(role=role, status="Approved").filter(
+            Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())
+        ).exists():
+            raise ValidationError({"role": "An active principal for this role already exists; use the normal appointment workflow."})
+        now = timezone.now()
+        application = ProfessionalApplication.objects.create(
+            user=target, role=role, classification="Beldium compliance personnel",
+            institution="Beldium", jurisdiction=jurisdiction, entitlement_requested=True,
+            status="Approved", recommendation="Staff bootstrap approval",
+            rationale="Initial manufacturing compliance desk appointment by Beldium staff.",
+            decided_at=now, submitted_at=now,
+        )
+        authority = ["Manufacturing compliance desk administration"] if role == HEAD else ["Independent eligibility approval"]
+        record = ProfessionalEligibilityRecord.objects.create(
+            application=application, user=target, role=role, authority=authority,
+            jurisdiction=jurisdiction, status="Approved", valid_until=date.today() + timedelta(days=365),
+            approver=request.user, version=application.version,
+            rationale="Initial principal appointed by authenticated Beldium staff.",
+        )
+        audit_action(request.user, "Manufacturing desk principal bootstrapped", record.reference, "Unappointed", "Approved", record.rationale,
+                     {"role": role, "user": str(target.pk), "valid_until": record.valid_until.isoformat()})
+        return Response({"id": str(record.id), "reference": record.reference, "user_id": str(target.pk),
+                         "role": role, "status": record.status, "valid_until": record.valid_until}, status=status.HTTP_201_CREATED)
 
 
 class ProfessionalStageView(APIView):

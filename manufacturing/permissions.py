@@ -91,7 +91,7 @@ def application_visible(user, application):
     role = role_record.role if role_record else ""
     if role == HEAD:
         return True
-    if role in {INTAKE, AUDITOR}:
+    if role in {INTAKE, AUDITOR, APPROVER}:
         return True
     if role_record and active_assignments(role_record).filter(application=application).exists():
         return True
