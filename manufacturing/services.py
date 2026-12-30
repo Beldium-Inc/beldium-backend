@@ -2,7 +2,9 @@ from datetime import date
 import hashlib
 import hmac
 import json
+import logging
 import uuid
+from urllib.request import Request, urlopen
 
 from django.conf import settings
 from django.db import transaction
@@ -24,6 +26,7 @@ REVIEW_GATES = {
     "Technical, process and material competency", "Jurisdiction", "Independence and confidentiality",
     "Delegated authority",
 }
+logger = logging.getLogger(__name__)
 STAGE_FIELDS = [
     {"legalName", "nationality", "residence", "contact", "identityEvidence"},
     {"institution", "appointmentType", "designation", "appointmentDate", "appointmentEvidence", "appointmentScope"},
@@ -91,12 +94,47 @@ def publish_hub_event(event_type, application, actor, payload, *, correlation_re
     encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode()
     secret = getattr(settings, "MANUFACTURING_INTEGRATION_SECRET", settings.SECRET_KEY).encode()
     signature = "sha256=" + hmac.new(secret, encoded, hashlib.sha256).hexdigest()
-    return ManufacturingIntegrationEvent.objects.create(
+    event = ManufacturingIntegrationEvent.objects.create(
         event_id=event_id, event_type=event_type, source="manufacturing-compliance",
         record_reference=str(payload.get("record", application.reference)),
         record_version=application.version, correlation_reference=correlation_reference,
         payload=envelope, signature=signature,
     )
+    transaction.on_commit(lambda event_id=event.event_id: deliver_manufacturing_event(event_id))
+    return event
+
+
+def deliver_manufacturing_event(event_id):
+    """Send one signed compliance outbox event to the Manufacturing Hub."""
+    from manufacturing.models import ManufacturingIntegrationEvent
+
+    event = ManufacturingIntegrationEvent.objects.filter(event_id=event_id).first()
+    if event is None:
+        return False
+    base_url = getattr(settings, "MANUFACTURING_HUB_INTEGRATION_URL", "").rstrip("/")
+    if not base_url:
+        event.delivery_status = "failed"
+        event.save(update_fields=["delivery_status", "updated_at"])
+        logger.error("Manufacturing Hub integration URL is not configured for event %s", event.event_id)
+        return False
+    request = Request(
+        f"{base_url}/{event.event_type}/",
+        data=json.dumps(event.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode(),
+        headers={"Content-Type": "application/json", "X-Beldium-Signature": event.signature},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            if not 200 <= response.status < 300:
+                raise RuntimeError(f"Manufacturing Hub returned HTTP {response.status}.")
+    except Exception:
+        event.delivery_status = "failed"
+        event.save(update_fields=["delivery_status", "updated_at"])
+        logger.exception("Manufacturing Hub delivery failed for event %s", event.event_id)
+        return False
+    event.delivery_status = "delivered"
+    event.save(update_fields=["delivery_status", "updated_at"])
+    return True
 
 
 def require_active_role(user, allowed):

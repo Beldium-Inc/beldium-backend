@@ -125,6 +125,11 @@ WAREHOUSING_PORTAL_URL = config("WAREHOUSING_PORTAL_URL", default="https://wareh
 INSURANCE_PORTAL_URL = config("INSURANCE_PORTAL_URL", default="https://insurance.beldium.com" if DEPLOYED else "http://insurance.localhost:8080")
 MANUFACTURING_PORTAL_URL = config("MANUFACTURING_PORTAL_URL", default="https://manufacturing.beldium.com" if DEPLOYED else "http://manufacturing.localhost:8080")
 MANUFACTURING_INTEGRATION_SECRET = config("MANUFACTURING_INTEGRATION_SECRET", default=SECRET_KEY)
+MANUFACTURING_HUB_INTEGRATION_URL = config(
+    "MANUFACTURING_HUB_INTEGRATION_URL",
+    default=("https://api.beldium.com/api/v1/manufacturing/hub/integrations" if DEPLOYED
+             else "http://127.0.0.1:8000/api/v1/manufacturing/hub/integrations"),
+).rstrip("/")
 
 if DEPLOYED:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
