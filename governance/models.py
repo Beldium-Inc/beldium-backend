@@ -65,6 +65,7 @@ class Sector(models.TextChoices):
     EXPORT = "export", "Exports"
     MARKETPLACE = "marketplace", "Marketplace"
     FINANCE = "finance", "Finance"
+    INSURANCE = "insurance", "Insurance"
 
 
 class GovernanceRole(models.TextChoices):

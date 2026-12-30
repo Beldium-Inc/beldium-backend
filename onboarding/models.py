@@ -85,11 +85,24 @@ class ParticipantApplication(TimeStampedModel):
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
         SUBMITTED = "submitted", "Submitted"
+        UNDER_REVIEW = "under_review", "Under review"
+        INFORMATION_REQUESTED = "information_requested", "Information requested"
+        RESUBMITTED = "resubmitted", "Resubmitted"
+        VERIFICATION_COMPLETED = "verification_completed", "Verification completed"
+        DECISION_RECORDED = "decision_recorded", "Decision recorded"
+        VERIFIED = "verified", "Verified"
+        CONDITIONALLY_ELIGIBLE = "conditionally_eligible", "Conditionally eligible"
+        REJECTED = "rejected", "Rejected"
+        RESTRICTED = "restricted", "Restricted"
 
     organisation = models.OneToOneField(Organisation, on_delete=models.CASCADE, related_name="participant_application")
     sector = models.CharField(max_length=20, choices=SECTOR_CHOICES, db_index=True)
     participant_subtype = models.CharField(max_length=20, choices=ParticipantSubtype.choices, blank=True, default="")
-    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    status = models.CharField(max_length=32, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    flow_version = models.PositiveSmallIntegerField(default=1, db_index=True)
+    steps = models.JSONField(default=dict, blank=True)
+    last_step = models.PositiveSmallIntegerField(default=1)
+    reference = models.CharField(max_length=50, blank=True, unique=True, null=True)
     company = models.JSONField(default=dict, blank=True)
     operations = models.JSONField(default=dict, blank=True)
     sites = models.JSONField(default=list, blank=True)
@@ -107,17 +120,38 @@ UPLOAD_EXTENSIONS = ["pdf", "doc", "docx", "jpg", "jpeg", "png"]
 
 
 class ParticipantDocument(TimeStampedModel):
-    """One uploaded document, keyed by the title the sector asks for. A new
-    upload under the same title replaces the file while the draft is open."""
+    """A document version; only the latest version is current."""
     application = models.ForeignKey(ParticipantApplication, on_delete=models.CASCADE, related_name="documents")
     title = models.CharField(max_length=200)
+    facility_id = models.CharField(max_length=36, blank=True, default="")
     file = models.FileField(upload_to="onboarding/participants/%Y/%m/", validators=[FileExtensionValidator(UPLOAD_EXTENSIONS)])
     original_name = models.CharField(max_length=255, blank=True, default="")
+    version = models.PositiveIntegerField(default=1)
+    is_current = models.BooleanField(default=True)
+    previous_version = models.ForeignKey("self", on_delete=models.PROTECT, null=True, blank=True, related_name="newer_versions")
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
 
     class Meta:
-        ordering = ["title"]
-        constraints = [models.UniqueConstraint(fields=["application", "title"], name="unique_participant_document_title")]
+        ordering = ["title", "-version"]
+        constraints = [
+            models.UniqueConstraint(fields=["application", "title", "facility_id", "version"], name="unique_participant_document_version"),
+            models.UniqueConstraint(fields=["application", "title", "facility_id"], condition=models.Q(is_current=True), name="unique_current_participant_document"),
+        ]
+
+
+class ParticipantEquipment(TimeStampedModel):
+    """Equipment declared in the operator flow, keyed to a facility row."""
+    application = models.ForeignKey(ParticipantApplication, on_delete=models.CASCADE, related_name="equipment_items")
+    facility_id = models.CharField(max_length=36)
+    name = models.CharField(max_length=200)
+    equipment_type = models.CharField(max_length=100)
+    quantity = models.PositiveIntegerField(default=1)
+    details = models.JSONField(default=dict, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["facility_id", "name"]
+        constraints = [models.UniqueConstraint(fields=["application", "facility_id", "name"], name="unique_operator_equipment_per_facility")]
 
 
 class RegulatorAccessRequest(TimeStampedModel):

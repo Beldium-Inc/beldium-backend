@@ -49,7 +49,7 @@ MARKETPLACE_PAYMENT_WEBHOOK_SECRET = config("MARKETPLACE_PAYMENT_WEBHOOK_SECRET"
 DEBUG = str(config("DEBUG", default="false")).strip().lower() in {"1", "true", "yes", "on", "debug", "development"}
 if DEBUG and DEPLOYED:
     raise ImproperlyConfigured(f"DEBUG must be off when ENVIRONMENT={ENVIRONMENT}.")
-ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="localhost,127.0.0.1, api.beldium.com, compliance.beldium.com, miners.beldium.com, logistics.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
+ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="localhost,127.0.0.1, api.beldium.com, compliance.beldium.com, finance.beldium.com, miners.beldium.com, logistics.beldium.com, insurance.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
 CSRF_TRUSTED_ORIGINS = config("CSRF_TRUSTED_ORIGINS", default="https://qualitycontrol.beldium.com,https://qac.beldium.com,https://finance.beldium.com", cast=lambda value: [x.strip() for x in value.split(",") if x.strip()])
 # The ECS Express Mode service URL (e.g. "xxxx.ecs.us-east-1.on.aws") is only
 # known once the service exists, so it is added separately from ALLOWED_HOSTS
@@ -79,7 +79,7 @@ COMPLIANCE_PORTAL_ORIGINS = config(
 )
 SECTOR_OPERATOR_ORIGINS = config(
     "SECTOR_OPERATOR_ORIGINS",
-    default="https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com,http://export.localhost:8080,http://processing.localhost:8080,http://warehousing.localhost:8080",
+    default="https://export.beldium.com,https://processing.beldium.com,https://warehousing.beldium.com,https://warehouse.beldium.com,https://insurance.beldium.com,http://export.localhost:8080,http://processing.localhost:8080,http://warehousing.localhost:8080,http://insurance.localhost:8080",
     cast=lambda value: [x.strip() for x in value.split(",") if x.strip()],
 )
 for _origin in SECTOR_OPERATOR_ORIGINS:
@@ -122,6 +122,7 @@ FINANCE_PORTAL_URL = config("FINANCE_PORTAL_URL", default="https://finance.beldi
 EXPORT_PORTAL_URL = config("EXPORT_PORTAL_URL", default="https://export.beldium.com" if DEPLOYED else "http://export.localhost:8080")
 PROCESSING_PORTAL_URL = config("PROCESSING_PORTAL_URL", default="https://processing.beldium.com" if DEPLOYED else "http://processing.localhost:8080")
 WAREHOUSING_PORTAL_URL = config("WAREHOUSING_PORTAL_URL", default="https://warehousing.beldium.com" if DEPLOYED else "http://warehousing.localhost:8080")
+INSURANCE_PORTAL_URL = config("INSURANCE_PORTAL_URL", default="https://insurance.beldium.com" if DEPLOYED else "http://insurance.localhost:8080")
 
 if DEPLOYED:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
