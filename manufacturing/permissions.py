@@ -114,7 +114,7 @@ def record_visible(user, record):
     if not role_record:
         return False
     role = role_record.role
-    if role == HEAD:
+    if role in {HEAD, APPROVER}:
         return True
     if role == AUDITOR:
         return False
