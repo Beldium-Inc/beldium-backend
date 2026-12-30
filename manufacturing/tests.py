@@ -198,7 +198,7 @@ class ManufacturingReviewFixTests(APITestCase):
         )
         self.client.force_authenticate(head)
         response = self.client.post(
-            "/api/v1/manufacturing/compliance/invitations/",
+            "/api/v1/manufacturing/compliance/professional-invitations/",
             {"email": expired.email, "name": "New Invitee", "role": HEAD,
              "institution": "Beldium", "classification": "Beldium compliance personnel",
              "jurisdiction": "Nigeria", "competency_scope": "Compliance review",
