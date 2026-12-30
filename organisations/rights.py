@@ -220,6 +220,17 @@ def build_me(user, sector):
         payload.update({"dashboard": "operator", "membership_status": "active", "rights": list(OPERATOR_RIGHTS)})
         return payload
 
+    if sector == "insurance":
+        from insurance.models import InsuranceProfessionalProfile
+        professional = InsuranceProfessionalProfile.objects.filter(user=user).first()
+        if professional:
+            payload.update({
+                "dashboard": "operator", "membership_role": "independent_insurance_professional",
+                "membership_status": "active", "insurance_profession": professional.profession,
+                "insurance_profile_status": professional.status,
+            })
+            return payload
+
     rows = list(
         OrganisationMembership.objects.filter(user=user)
         .select_related("organisation__compliance_application")

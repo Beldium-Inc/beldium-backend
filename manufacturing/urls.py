@@ -5,6 +5,7 @@ from manufacturing.access_views import (
     InvitationView, ProfessionalApplicationMeView, ProfessionalReviewView,
     ProfessionalStageView, ProfessionalSubmitView, ProfessionalRenewalView,
     ResumeEvidenceView, ExternalInstitutionPeopleView, ProfessionalBootstrapView,
+    ProfessionalBootstrapCancelView,
 )
 from manufacturing.views import (
     AppealView, ApplicationView, AuditView, CapacityView, ConfigView,
@@ -56,6 +57,7 @@ urlpatterns = [
     path("appeals/<uuid:pk>/", AppealView.as_view(), name="manufacturing-appeal-detail"),
     path("professionals/me/", ProfessionalApplicationMeView.as_view(), name="manufacturing-professional-me"),
     path("professionals/bootstrap/", ProfessionalBootstrapView.as_view(), name="manufacturing-professional-bootstrap"),
+    path("professionals/bootstrap/<uuid:pk>/cancel/", ProfessionalBootstrapCancelView.as_view(), name="manufacturing-professional-bootstrap-cancel"),
     path("professionals/me/stages/<int:stage>/", ProfessionalStageView.as_view(), name="manufacturing-professional-stage"),
     path("professionals/me/submit/", ProfessionalSubmitView.as_view(), name="manufacturing-professional-submit"),
     path("professionals/me/resume-evidence/", ResumeEvidenceView.as_view(), name="manufacturing-professional-resume-evidence"),

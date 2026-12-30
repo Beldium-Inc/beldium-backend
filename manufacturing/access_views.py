@@ -3,7 +3,6 @@ from datetime import date, timedelta
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
-from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -18,7 +17,9 @@ from manufacturing.models import (
     ProfessionalApplication, ProfessionalEligibilityRecord, ProfessionalInvitation,
     RegisterRecord,
 )
-from manufacturing.permissions import current_role, professional_record, require_role, require_writer
+from manufacturing.permissions import (
+    active_principal_records, current_role, professional_record, require_role, require_writer,
+)
 from manufacturing.serializers import (
     ExternalInstitutionSerializer, ProfessionalAccessRequestSerializer,
     ProfessionalApprovalSerializer, ProfessionalDecisionSerializer,
@@ -114,18 +115,14 @@ class ProfessionalBootstrapView(APIView):
         if not mfa.is_enabled(target):
             raise ValidationError({"email": "The principal must enable two-step sign-in before appointment."})
         active_principal_roles = {HEAD, APPROVER}
-        if ProfessionalEligibilityRecord.objects.filter(user=target, role__in=active_principal_roles, status="Approved").filter(
-            Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())
-        ).exists():
+        if any(record.role in active_principal_roles for record in active_principal_records(user=target)):
             raise ValidationError({"email": "This person already holds an active manufacturing desk principal role."})
         if ProfessionalApplication.objects.filter(
             user=target, role__in=active_principal_roles, status="Awaiting independent approval",
             recommendation="Staff bootstrap approval",
         ).exists():
             raise ValidationError({"email": "This person already has a pending desk principal appointment."})
-        if ProfessionalEligibilityRecord.objects.filter(role=role, status="Approved").filter(
-            Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())
-        ).exists():
+        if active_principal_records(role=role):
             raise ValidationError({"role": "An active principal for this role already exists; use the normal appointment workflow."})
         now = timezone.now()
         application = ProfessionalApplication.objects.create(
@@ -140,6 +137,29 @@ class ProfessionalBootstrapView(APIView):
                      {"role": role, "user": str(target.pk), "second_approver_required": True})
         return Response({"id": str(application.id), "reference": application.reference, "user_id": str(target.pk),
                          "role": role, "status": application.status, "second_approver_required": True}, status=status.HTTP_201_CREATED)
+
+
+class ProfessionalBootstrapCancelView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request, pk):
+        if not (request.user.is_staff or request.user.is_superuser):
+            raise PermissionDenied("Only Beldium staff can cancel a desk principal request.")
+        application = get_object_or_404(ProfessionalApplication.objects.select_for_update(), pk=pk)
+        if (application.reviewer_id != request.user.id
+                or application.recommendation != "Staff bootstrap approval"
+                or application.status != "Awaiting independent approval"):
+            raise PermissionDenied("Only the requesting staff member can cancel an open bootstrap request.")
+        previous = application.status
+        application.status = "Declined"
+        application.rationale = "Bootstrap appointment request cancelled by the requesting staff member."
+        application.decided_at = timezone.now()
+        application.version += 1
+        application.save(update_fields=["status", "rationale", "decided_at", "version", "updated_at"])
+        audit_action(request.user, "Manufacturing desk principal request cancelled", application.reference,
+                     previous, application.status, application.rationale)
+        return Response({"reference": application.reference, "status": application.status})
 
 
 class ProfessionalStageView(APIView):
@@ -460,13 +480,9 @@ class ProfessionalReviewView(APIView):
                 if application.status != "Awaiting independent approval":
                     raise ValidationError("This bootstrap request has already been decided.")
                 active_principal_roles = {HEAD, APPROVER}
-                if ProfessionalEligibilityRecord.objects.filter(
-                    user=application.user, role__in=active_principal_roles, status="Approved",
-                ).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())).exists():
+                if any(record.role in active_principal_roles for record in active_principal_records(user=application.user)):
                     raise ValidationError("This person already holds an active manufacturing desk principal role.")
-                if ProfessionalEligibilityRecord.objects.filter(
-                    role=application.role, status="Approved",
-                ).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())).exists():
+                if active_principal_records(role=application.role):
                     raise ValidationError("An active principal for this role already exists.")
                 now = timezone.now()
                 application.status = "Approved"

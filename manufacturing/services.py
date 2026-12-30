@@ -218,6 +218,8 @@ def application_record_visible(user, application):
 
 
 def outcome_refusal(role, record, outcome):
+    if role == "Senior Manufacturing Compliance Approver":
+        return "The Senior Approver has read-only register access; independent outcome recording is handled on the eligibility decision."
     if role in NO_WRITE:
         return "Your role does not have assessment write authority."
     if record.kind == RegisterRecord.Kind.ASSESSMENT and role != HEAD and record.owning_role != role:

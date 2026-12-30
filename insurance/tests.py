@@ -11,9 +11,11 @@ from insurance.models import (
     InsuranceApplication, InsuranceApplicationStatus, InsuranceClaim, InsuranceClaimPayment,
     InsuranceComplianceAppeal, InsuranceComplianceCase, InsuranceFamily, InsuranceInstitutionMember,
     InsuranceInstitutionProfile, InsuranceOpportunity, InsurancePolicy, InsurancePremiumRecord,
+    InsuranceProfessionalProfile,
     InsuranceQuote, InsuranceRole, InsuranceReviewerAppointment,
 )
 from organisations.models import Organisation
+from organisations.rights import build_me
 
 
 class InsuranceServicingTests(APITestCase):
@@ -127,8 +129,19 @@ class InsuranceComplianceReviewTests(APITestCase):
         refused = self.client.post(self.case_url(), {"action": "decision", "outcome": "Approved", "reason": "reviewed"}, format="json")
         self.assertEqual(refused.status_code, 403)
 
+        self.client.force_authenticate(self.staff)
+        staff_refused = self.client.post(self.case_url(), {"action": "decision", "outcome": "Approved", "reason": "staff"}, format="json")
+        self.assertEqual(staff_refused.status_code, 403)
+
         device = self.enable_mfa(self.senior)
         self.client.force_authenticate(self.senior)
+        missing_reviews = self.client.post(self.case_url(), {
+            "action": "decision", "outcome": "Approved", "reason": "Independent review complete.", "mfaCode": self.code(device),
+        }, format="json")
+        self.assertEqual(missing_reviews.status_code, 400)
+        self.case.evidence_reviews = [{"documentId": "DOC-1", "status": "Verified", "reviewerId": str(self.reviewer.id)}]
+        self.case.assessments = [{"type": "Corporate verification", "result": "Pass", "reviewerId": str(self.reviewer.id)}]
+        self.case.save(update_fields=["evidence_reviews", "assessments", "updated_at"])
         response = self.client.post(self.case_url(), {
             "action": "decision", "outcome": "Approved", "reason": "Independent review complete.", "mfaCode": self.code(device),
         }, format="json")
@@ -152,8 +165,21 @@ class InsuranceComplianceReviewTests(APITestCase):
         appeal.refresh_from_db()
         self.assertEqual(appeal.decided_by_id, self.appeals.id)
 
+    def test_independent_insurance_professional_gets_their_insurance_dashboard(self):
+        person = User.objects.create_user("independent-insurance@example.com", "Password-2026!")
+        profile = InsuranceProfessionalProfile.objects.create(
+            user=person, profession="Loss adjuster", status=InsuranceProfessionalProfile.Status.APPROVED,
+        )
+        me = build_me(person, "insurance")
+        self.assertEqual(me["dashboard"], "operator")
+        self.assertEqual(me["membership_role"], "independent_insurance_professional")
+        self.assertEqual(me["insurance_profession"], profile.profession)
+
     def test_wrong_final_decision_codes_persist_and_lock_out(self):
         self.enable_mfa(self.senior)
+        self.case.evidence_reviews = [{"documentId": "DOC-1", "status": "Verified", "reviewerId": str(self.reviewer.id)}]
+        self.case.assessments = [{"type": "Corporate verification", "result": "Pass", "reviewerId": str(self.reviewer.id)}]
+        self.case.save(update_fields=["evidence_reviews", "assessments", "updated_at"])
         self.client.force_authenticate(self.senior)
         payload = {"action": "decision", "outcome": "Approved", "reason": "Independent decision.", "mfaCode": "000000"}
         statuses = [self.client.post(self.case_url(), payload, format="json").status_code for _ in range(5)]
