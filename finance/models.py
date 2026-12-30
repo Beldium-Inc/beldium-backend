@@ -680,7 +680,8 @@ class FinanceDisbursement(TimeStampedModel):
 
 
 class FinanceCollateral(TimeStampedModel):
-    transaction = models.OneToOneField(FinanceTransaction, on_delete=models.CASCADE, related_name="collateral")
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.CASCADE, related_name="collateral_records")
+    application = models.OneToOneField(FinanceTransactionApplication, on_delete=models.CASCADE, null=True, blank=True, related_name="collateral")
     asset = models.CharField(max_length=255)
     owner = models.CharField(max_length=255)
     valuation = models.DecimalField(max_digits=18, decimal_places=2)
@@ -690,7 +691,8 @@ class FinanceCollateral(TimeStampedModel):
 
 
 class FinanceInsuranceCover(TimeStampedModel):
-    transaction = models.OneToOneField(FinanceTransaction, on_delete=models.CASCADE, related_name="insurance_cover")
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.CASCADE, related_name="insurance_cover_records")
+    application = models.OneToOneField(FinanceTransactionApplication, on_delete=models.CASCADE, null=True, blank=True, related_name="insurance_cover")
     insurer = models.CharField(max_length=255)
     policy = models.CharField(max_length=150)
     coverage = models.DecimalField(max_digits=18, decimal_places=2)
@@ -699,6 +701,10 @@ class FinanceInsuranceCover(TimeStampedModel):
     exclusions = models.TextField(blank=True)
     deductible = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     status = models.CharField(max_length=20, default="Pending")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="finance_insurance_covers_submitted")
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="finance_insurance_covers_reviewed")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_reason = models.TextField(blank=True)
 
 
 class FinanceSettlementRecord(TimeStampedModel):

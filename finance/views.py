@@ -1,6 +1,6 @@
 from django.utils import timezone
 from collections import OrderedDict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import json
@@ -82,6 +82,7 @@ FINANCE_STEPS = [
 OPTIONAL_FINANCE_FIELDS = {
     "tradingName", "website", "parent", "professionalID", "licenceIssue", "licenceExpiry", "tax", "assets", "adequacy",
 }
+FINANCE_IDENTITY_FIELDS = {"legalName", "registration", "country", "classification"}
 FINANCE_CATALOGUE_PATH = Path(__file__).resolve().parent / "data" / "evidence_catalogue_v1.json"
 
 
@@ -175,6 +176,13 @@ class FinanceApplicationView(APIView):
         data = request.data.get("data")
         if not isinstance(data, dict):
             raise ValidationError({"data": "Provide the step data as an object."})
+        if index != 1:
+            changed_identity = [
+                key for key in FINANCE_IDENTITY_FIELDS
+                if key in data and _normalise(data[key]) != _normalise(application.data.get(key))
+            ]
+            if changed_identity:
+                raise ValidationError({key: "Institution identity can only be changed in step 2; later steps cannot replace it." for key in changed_identity})
         combined = {**application.data, **data}
         for collection in ("licences", "governance", "personnel"):
             if collection in request.data:
@@ -780,6 +788,7 @@ FINANCE_ACTION_ROLES = {
     "revalue": [FinanceInstitutionRole.RISK, FinanceInstitutionRole.FACILITY, FinanceInstitutionRole.PORTFOLIO],
     "collateral": [FinanceInstitutionRole.RISK, FinanceInstitutionRole.FACILITY, FinanceInstitutionRole.PORTFOLIO],
     "insurance": [FinanceInstitutionRole.RISK, FinanceInstitutionRole.COMPLIANCE],
+    "insurance_review": [FinanceInstitutionRole.COMPLIANCE],
     "respond_request": [FinanceInstitutionRole.ADMIN, FinanceInstitutionRole.COMPLIANCE],
 }
 ASSESSMENT_ROLE = {
@@ -1191,6 +1200,15 @@ def require_finance_step_up(user, code):
         raise PermissionDenied("A fresh valid second factor is required.") from exc
 
 
+def finance_step_up_error_response(user, code):
+    """Return a response inside the caller's atomic block so failed-code counters commit."""
+    try:
+        require_finance_step_up(user, code)
+    except PermissionDenied as exc:
+        return Response({"detail": str(exc.detail)}, status=exc.status_code)
+    return None
+
+
 class FinanceTransactionActionView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -1300,13 +1318,17 @@ class FinanceTransactionActionView(APIView):
                 raise PermissionDenied("A conflicted reviewer cannot vote.")
             if not member.authority_expires_at or member.authority_expires_at <= timezone.now() or member.authority_limit <= 0 or offer.amount > member.authority_limit or offer.amount > app.product.delegated_authority_usd:
                 raise PermissionDenied("The offer exceeds your current authority.")
-            require_finance_step_up(request.user, request.data.get("mfaCode"))
+            step_up_error = finance_step_up_error_response(request.user, request.data.get("mfaCode"))
+            if step_up_error:
+                return step_up_error
             vote = FinanceCommitteeVote.objects.create(offer=offer, voter=request.user, vote=request.data.get("vote"), proposed_result=request.data.get("proposedResult"), reason=request.data.get("reason", ""))
             finance_audit(request.user, member.institution, "committee.voted", "FinanceCommitteeVote", vote, new_value={"vote": vote.vote, "result": vote.proposed_result}, role=member.role)
             return Response({"id": str(vote.id)}, status=201)
         if action == "confirm":
             offer = get_object_or_404(FinanceOffer, pk=request.data.get("offerId"), application=app)
-            require_finance_step_up(request.user, request.data.get("mfaCode"))
+            step_up_error = finance_step_up_error_response(request.user, request.data.get("mfaCode"))
+            if step_up_error:
+                return step_up_error
             approvals = list(offer.votes.filter(vote="Approve").values_list("voter_id", "proposed_result"))
             consensus = next((result for result in {row[1] for row in approvals} if sum(r == result for _, r in approvals) >= 2), None)
             if not consensus:
@@ -1336,7 +1358,7 @@ class FinanceTransactionActionView(APIView):
             return Response({"securityStatus": app.security_status, "escrowStatus": app.escrow_status})
         if action == "activate":
             offer = app.offers.order_by("-version").first()
-            coverage = FinanceInsuranceCover.objects.filter(transaction=tx, status="Verified", expiry__gte=date.today()).exists()
+            coverage = FinanceInsuranceCover.objects.filter(application=app, status="Verified", expiry__gte=date.today()).exists()
             verified_passport = bool(tx.passport) and all(item.get("status") == "Verified" for item in tx.passport)
             available = member.institution.approved_capital or Decimal("0.00")
             committed = FinanceFacility.objects.filter(application__institution=member.institution, status=FinanceFacility.Status.ACTIVE).aggregate(total=models.Sum("amount"))["total"] or Decimal("0.00")
@@ -1366,7 +1388,7 @@ class FinanceTransactionActionView(APIView):
             return Response({"reservedAmount": str(amount)})
         if action == "disbursement_request":
             facility = get_object_or_404(FinanceFacility, application=app, status=FinanceFacility.Status.ACTIVE)
-            cover = FinanceInsuranceCover.objects.filter(transaction=tx, status="Verified", expiry__gte=date.today()).exists()
+            cover = FinanceInsuranceCover.objects.filter(application=app, status="Verified", expiry__gte=date.today()).exists()
             if not cover or tx.exception:
                 raise ValidationError({"facility": "Valid insurance and no open exception are required."})
             sector = str(request.data.get("sector", ""))
@@ -1382,11 +1404,15 @@ class FinanceTransactionActionView(APIView):
             return Response({"id": str(item.id), "status": item.status}, status=201)
         if action == "disbursement_check":
             item = get_object_or_404(FinanceDisbursement.objects.select_for_update().select_related("facility", "maker"), pk=request.data.get("disbursementId"), facility__application=app)
+            if item.status != FinanceDisbursement.Status.PENDING:
+                raise ValidationError({"disbursement": "Only a pending disbursement can be checked."})
             if item.maker_id == request.user.id:
                 raise PermissionDenied("The maker cannot approve their own disbursement.")
             if not member.authority_expires_at or member.authority_expires_at <= timezone.now() or member.authority_limit < item.amount:
                 raise PermissionDenied("You do not have enough current authority for this disbursement.")
-            require_finance_step_up(request.user, request.data.get("mfaCode"))
+            step_up_error = finance_step_up_error_response(request.user, request.data.get("mfaCode"))
+            if step_up_error:
+                return step_up_error
             decision = request.data.get("decision")
             if decision not in {"pay", "reject", "return", "approve_smaller"}:
                 raise ValidationError({"decision": "Choose pay, reject, return or approve_smaller."})
@@ -1402,15 +1428,41 @@ class FinanceTransactionActionView(APIView):
             item.save(update_fields=["checker", "status", "approved_amount", "notes", "updated_at"])
             return Response({"id": str(item.id), "status": item.status})
         if action == "collateral":
-            coll = FinanceCollateral.objects.update_or_create(transaction=tx, defaults={"asset": request.data.get("asset", ""), "owner": request.data.get("owner", ""), "valuation": request.data.get("valuation", 0), "valuation_date": request.data.get("valuationDate", date.today()), "security_status": request.data.get("securityStatus", "Pending"), "encumbrances": request.data.get("encumbrances", "")})[0]
+            try:
+                valuation = Decimal(str(request.data.get("valuation", "")))
+                valuation_date = date.fromisoformat(str(request.data.get("valuationDate", date.today().isoformat())))
+            except (InvalidOperation, TypeError, ValueError):
+                raise ValidationError({"collateral": "Provide a valid valuation and valuation date."})
+            if not valuation.is_finite() or valuation <= 0:
+                raise ValidationError({"valuation": "Valuation must be a finite amount above zero."})
+            coll = FinanceCollateral.objects.update_or_create(application=app, defaults={"transaction": tx, "asset": request.data.get("asset", ""), "owner": request.data.get("owner", ""), "valuation": valuation, "valuation_date": valuation_date, "security_status": "Pending", "encumbrances": request.data.get("encumbrances", "")})[0]
             facility = FinanceFacility.objects.filter(application=app).first()
             compared = facility.amount if facility else tx.financing_need
             if coll.valuation < compared:
-                tx.risk, tx.exception = "High", "Collateral shortfall"
-                tx.save(update_fields=["risk", "exception", "updated_at"])
-            return Response({"id": str(coll.id), "loanToValue": str((compared / coll.valuation) if coll.valuation else Decimal("0")), "risk": tx.risk, "exception": tx.exception})
+                app.security_status = "Shortfall"
+            else:
+                app.security_status = "Pending"
+            app.save(update_fields=["security_status", "updated_at"])
+            return Response({"id": str(coll.id), "loanToValue": str((compared / coll.valuation) if coll.valuation else Decimal("0")), "securityStatus": app.security_status})
         if action == "insurance":
-            cover = FinanceInsuranceCover.objects.update_or_create(transaction=tx, defaults={"insurer": request.data.get("insurer", ""), "policy": request.data.get("policy", ""), "coverage": request.data.get("coverage", 0), "expiry": request.data.get("expiry", date.today()), "beneficiary": request.data.get("beneficiary", ""), "exclusions": request.data.get("exclusions", ""), "deductible": request.data.get("deductible", 0), "status": request.data.get("status", "Pending")})[0]
+            cover = FinanceInsuranceCover.objects.update_or_create(application=app, defaults={"transaction": tx, "insurer": request.data.get("insurer", ""), "policy": request.data.get("policy", ""), "coverage": request.data.get("coverage", 0), "expiry": request.data.get("expiry", date.today()), "beneficiary": request.data.get("beneficiary", ""), "exclusions": request.data.get("exclusions", ""), "deductible": request.data.get("deductible", 0), "status": "Pending", "submitted_by": request.user, "reviewed_by": None, "reviewed_at": None, "review_reason": ""})[0]
+            return Response({"id": str(cover.id), "status": cover.status})
+        if action == "insurance_review":
+            cover = get_object_or_404(FinanceInsuranceCover.objects.select_for_update(), application=app)
+            if cover.status != "Pending":
+                raise ValidationError({"insurance": "Only pending insurance evidence can be reviewed."})
+            if cover.submitted_by_id == request.user.id:
+                raise PermissionDenied("The submitter cannot verify their own insurance evidence.")
+            outcome = request.data.get("outcome")
+            reason = str(request.data.get("reason", "")).strip()
+            if outcome not in {"Verified", "Rejected"} or not reason:
+                raise ValidationError({"insurance": "Choose Verified or Rejected and provide a review reason."})
+            step_up_error = finance_step_up_error_response(request.user, request.data.get("mfaCode"))
+            if step_up_error:
+                return step_up_error
+            cover.status, cover.reviewed_by, cover.reviewed_at, cover.review_reason = outcome, request.user, timezone.now(), reason
+            cover.save(update_fields=["status", "reviewed_by", "reviewed_at", "review_reason", "updated_at"])
+            finance_audit(request.user, member.institution, "insurance.cover_reviewed", "FinanceInsuranceCover", cover, new_value={"status": outcome}, reason=reason, role=member.role)
             return Response({"id": str(cover.id), "status": cover.status})
         if action in {"buyer_proceeds", "repayment", "reconcile"}:
             facility = get_object_or_404(FinanceFacility, application=app)
