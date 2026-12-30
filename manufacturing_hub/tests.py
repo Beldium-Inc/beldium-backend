@@ -313,4 +313,4 @@ class ManufacturingHubSectionFourTests(TestCase):
             format="json",
         )
         self.assertEqual(response.status_code, 400, response.data)
-        self.assertIn("name", response.data)
+        self.assertIn("name", response.data["error"]["details"])
