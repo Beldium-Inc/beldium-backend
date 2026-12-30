@@ -108,9 +108,21 @@ class ProfessionalBootstrapView(APIView):
         target = User.objects.filter(email__iexact=email, is_active=True).first()
         if not target:
             raise ValidationError({"email": "Choose an active Beldium user account."})
+        if target.pk == request.user.pk:
+            raise PermissionDenied("A staff member cannot appoint themselves as a manufacturing desk principal.")
         from accounts import mfa
         if not mfa.is_enabled(target):
             raise ValidationError({"email": "The principal must enable two-step sign-in before appointment."})
+        active_principal_roles = {HEAD, APPROVER}
+        if ProfessionalEligibilityRecord.objects.filter(user=target, role__in=active_principal_roles, status="Approved").filter(
+            Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())
+        ).exists():
+            raise ValidationError({"email": "This person already holds an active manufacturing desk principal role."})
+        if ProfessionalApplication.objects.filter(
+            user=target, role__in=active_principal_roles, status="Awaiting independent approval",
+            recommendation="Staff bootstrap approval",
+        ).exists():
+            raise ValidationError({"email": "This person already has a pending desk principal appointment."})
         if ProfessionalEligibilityRecord.objects.filter(role=role, status="Approved").filter(
             Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())
         ).exists():
@@ -119,21 +131,15 @@ class ProfessionalBootstrapView(APIView):
         application = ProfessionalApplication.objects.create(
             user=target, role=role, classification="Beldium compliance personnel",
             institution="Beldium", jurisdiction=jurisdiction, entitlement_requested=True,
-            status="Approved", recommendation="Staff bootstrap approval",
-            rationale="Initial manufacturing compliance desk appointment by Beldium staff.",
-            decided_at=now, submitted_at=now,
+            status="Awaiting independent approval", recommendation="Staff bootstrap approval",
+            rationale="Initial manufacturing compliance desk appointment requested by Beldium staff.",
+            reviewer=request.user, submitted_at=now,
         )
-        authority = ["Manufacturing compliance desk administration"] if role == HEAD else ["Independent eligibility approval"]
-        record = ProfessionalEligibilityRecord.objects.create(
-            application=application, user=target, role=role, authority=authority,
-            jurisdiction=jurisdiction, status="Approved", valid_until=date.today() + timedelta(days=365),
-            approver=request.user, version=application.version,
-            rationale="Initial principal appointed by authenticated Beldium staff.",
-        )
-        audit_action(request.user, "Manufacturing desk principal bootstrapped", record.reference, "Unappointed", "Approved", record.rationale,
-                     {"role": role, "user": str(target.pk), "valid_until": record.valid_until.isoformat()})
-        return Response({"id": str(record.id), "reference": record.reference, "user_id": str(target.pk),
-                         "role": role, "status": record.status, "valid_until": record.valid_until}, status=status.HTTP_201_CREATED)
+        audit_action(request.user, "Manufacturing desk principal appointment requested", application.reference,
+                     "Unappointed", application.status, application.rationale,
+                     {"role": role, "user": str(target.pk), "second_approver_required": True})
+        return Response({"id": str(application.id), "reference": application.reference, "user_id": str(target.pk),
+                         "role": role, "status": application.status, "second_approver_required": True}, status=status.HTTP_201_CREATED)
 
 
 class ProfessionalStageView(APIView):
@@ -436,6 +442,50 @@ class ProfessionalReviewView(APIView):
     def post(self, request, pk=None):
         application = get_object_or_404(ProfessionalApplication, pk=pk)
         action = request.data.get("action")
+        if action == "bootstrap_approve":
+            if not (request.user.is_staff or request.user.is_superuser):
+                raise PermissionDenied("Only Beldium staff can confirm a bootstrap appointment.")
+            if application.reviewer_id == request.user.id or application.user_id == request.user.id:
+                raise PermissionDenied("A different staff member must approve the bootstrap request.")
+            if (application.role not in {HEAD, APPROVER} or application.status != "Awaiting independent approval"
+                    or application.recommendation != "Staff bootstrap approval"):
+                raise ValidationError("This is not an open manufacturing desk bootstrap request.")
+            from accounts import mfa
+            device = mfa.confirmed_device(request.user)
+            if device is None:
+                raise PermissionDenied("Set up two-step sign-in before approving a desk principal.")
+            mfa.verify(device, request.data.get("mfa_code"))
+            with transaction.atomic():
+                application = ProfessionalApplication.objects.select_for_update().get(pk=application.pk)
+                if application.status != "Awaiting independent approval":
+                    raise ValidationError("This bootstrap request has already been decided.")
+                active_principal_roles = {HEAD, APPROVER}
+                if ProfessionalEligibilityRecord.objects.filter(
+                    user=application.user, role__in=active_principal_roles, status="Approved",
+                ).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())).exists():
+                    raise ValidationError("This person already holds an active manufacturing desk principal role.")
+                if ProfessionalEligibilityRecord.objects.filter(
+                    role=application.role, status="Approved",
+                ).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=date.today())).exists():
+                    raise ValidationError("An active principal for this role already exists.")
+                now = timezone.now()
+                application.status = "Approved"
+                application.rationale = str(request.data.get("reason", "")).strip() or "Initial principal independently approved by Beldium staff."
+                application.decided_at = now
+                application.version += 1
+                application.save(update_fields=["status", "rationale", "decided_at", "version", "updated_at"])
+                authority = ["Manufacturing compliance desk administration"] if application.role == HEAD else ["Independent eligibility approval"]
+                record = ProfessionalEligibilityRecord.objects.create(
+                    application=application, user=application.user, role=application.role, authority=authority,
+                    jurisdiction=application.jurisdiction, status="Approved", valid_until=date.today() + timedelta(days=365),
+                    approver=request.user, version=application.version, rationale=application.rationale,
+                )
+                audit_action(request.user, "Manufacturing desk principal bootstrapped", record.reference,
+                             "Awaiting independent approval", "Approved", application.rationale,
+                             {"role": application.role, "user": str(application.user_id), "requester": str(application.reviewer_id),
+                              "valid_until": record.valid_until.isoformat()})
+            return Response({"id": str(record.id), "reference": record.reference, "user_id": str(record.user_id),
+                             "role": record.role, "status": record.status, "valid_until": record.valid_until})
         if action == "recommend":
             role = require_writer(request.user, {HEAD, COMPETENCY})
             if application.user_id == request.user.id or application.status != "Pending assessment":

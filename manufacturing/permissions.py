@@ -89,7 +89,7 @@ def active_assignments(record):
 def application_visible(user, application):
     role_record = professional_record(user)
     role = role_record.role if role_record else ""
-    if role == HEAD:
+    if role in {HEAD, APPROVER}:
         return True
     if role in {INTAKE, AUDITOR, APPROVER}:
         return True

@@ -6,7 +6,7 @@ from rest_framework.test import APITestCase
 from accounts import totp
 from accounts.models import AuthenticatorDevice, User
 from manufacturing.models import (
-    ManufacturingApplication, ProfessionalApplication, ProfessionalEligibilityRecord,
+    ManufacturingApplication, ProfessionalApplication, ProfessionalEligibilityRecord, RegisterRecord,
 )
 from manufacturing.permissions import APPROVER, HEAD, current_role
 
@@ -40,23 +40,49 @@ class ManufacturingReviewFixTests(APITestCase):
         senior = User.objects.create_user("senior-mfg@example.com", "Password-2026!")
         self.enable_mfa(senior)
         self.grant_role(senior, APPROVER)
+        assessment = RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.ASSESSMENT,
+            name="Corporate review", area="Corporate verification", owning_role="Corporate Verification Officer",
+        )
         self.client.force_authenticate(senior)
         response = self.client.get(f"/api/v1/manufacturing/compliance/applications/{self.application.id}/eligibility/")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data, [])
+        assessments = self.client.get(
+            f"/api/v1/manufacturing/compliance/registers/assessments/?application={self.application.id}"
+        )
+        self.assertEqual(assessments.status_code, 200, assessments.data)
+        self.assertEqual([row["id"] for row in assessments.data], [str(assessment.id)])
 
     def test_staff_can_bootstrap_first_head_and_senior_but_regular_users_cannot(self):
         head = User.objects.create_user("head-mfg@example.com", "Password-2026!")
         self.enable_mfa(head)
         endpoint = "/api/v1/manufacturing/compliance/professionals/bootstrap/"
+        staff_second = User.objects.create_user("second-staff-mfg@example.com", "Password-2026!", is_staff=True)
+        second_secret = self.enable_mfa(staff_second).secret
         payload = {"email": head.email, "role": HEAD, "jurisdiction": "Nigeria"}
         self.client.force_authenticate(self.applicant)
         self.assertEqual(self.client.post(endpoint, payload, format="json").status_code, 403)
 
         self.client.force_authenticate(self.staff)
-        response = self.client.post(endpoint, payload, format="json")
-        self.assertEqual(response.status_code, 201, response.data)
+        self_appointment = self.client.post(endpoint, {"email": self.staff.email, "role": HEAD, "jurisdiction": "Nigeria"}, format="json")
+        self.assertEqual(self_appointment.status_code, 403)
+        requested = self.client.post(endpoint, payload, format="json")
+        self.assertEqual(requested.status_code, 201, requested.data)
+        self.assertEqual(requested.data["status"], "Awaiting independent approval")
+        self.assertEqual(current_role(head), "")
+        self_approval = self.client.post(f"/api/v1/manufacturing/compliance/professionals/{requested.data['id']}/", {
+            "action": "bootstrap_approve", "mfa_code": "000000",
+        }, format="json")
+        self.assertEqual(self_approval.status_code, 403)
+
+        self.client.force_authenticate(staff_second)
+        approved = self.client.post(f"/api/v1/manufacturing/compliance/professionals/{requested.data['id']}/", {
+            "action": "bootstrap_approve", "mfa_code": totp.code_at_step(second_secret, totp.current_step()),
+        }, format="json")
+        self.assertEqual(approved.status_code, 200, approved.data)
         self.assertEqual(current_role(head), HEAD)
+        self.client.force_authenticate(self.staff)
         duplicate = self.client.post(endpoint, payload, format="json")
         self.assertEqual(duplicate.status_code, 400)
 
@@ -64,6 +90,15 @@ class ManufacturingReviewFixTests(APITestCase):
         self.enable_mfa(senior)
         response = self.client.post(endpoint, {"email": senior.email, "role": APPROVER, "jurisdiction": "Nigeria"}, format="json")
         self.assertEqual(response.status_code, 201, response.data)
+        # A different person can take the other principal role, but the Head
+        # above cannot be appointed to both roles.
+        both_roles = self.client.post(endpoint, {"email": head.email, "role": APPROVER, "jurisdiction": "Nigeria"}, format="json")
+        self.assertEqual(both_roles.status_code, 400)
+        self.client.force_authenticate(staff_second)
+        response = self.client.post(f"/api/v1/manufacturing/compliance/professionals/{response.data['id']}/", {
+            "action": "bootstrap_approve", "mfa_code": totp.code_at_step(second_secret, totp.current_step() + 1),
+        }, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(current_role(senior), APPROVER)
 
     def test_register_record_ignores_requested_verified_status(self):
