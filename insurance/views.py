@@ -86,7 +86,7 @@ def _active_insurance_appointments(user, role=None):
 
 
 def _insurance_case_in_scope(user, case, roles=None):
-    if user.is_staff or user.is_superuser:
+    if (user.is_staff or user.is_superuser) and roles is None:
         return True
     appointments = _active_insurance_appointments(user)
     if roles:
@@ -841,6 +841,10 @@ class InsuranceComplianceCaseView(APIView):
         elif action == "decision":
             if not _insurance_case_in_scope(request.user, case, [INSURANCE_REVIEWER_ROLES["senior"]]):
                 raise PermissionDenied("Only a scoped Senior Insurance Compliance Approver can decide this application.")
+            if not case.evidence_reviews:
+                raise serializers.ValidationError({"evidenceReviews": "Complete at least one evidence review before a final decision."})
+            if not case.assessments:
+                raise serializers.ValidationError({"assessments": "Complete at least one assessment before a final decision."})
             prior_reviewers = {str(case.assigned_reviewer_id or "")}
             prior_reviewers.update(str(x.get("reviewerId", "")) for x in case.evidence_reviews)
             prior_reviewers.update(str(x.get("reviewerId", "")) for x in case.assessments)
