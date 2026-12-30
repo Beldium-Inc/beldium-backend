@@ -54,6 +54,23 @@ class ManufacturingReviewFixTests(APITestCase):
         self.assertEqual(assessments.status_code, 200, assessments.data)
         self.assertEqual([row["id"] for row in assessments.data], [str(assessment.id)])
 
+    def test_senior_approver_can_read_but_cannot_change_register_records(self):
+        senior = User.objects.create_user("senior-read-only@example.com", "Password-2026!")
+        self.enable_mfa(senior)
+        self.grant_role(senior, APPROVER)
+        assessment = RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.FACILITY,
+            name="Forge One", status="Under review",
+        )
+        self.client.force_authenticate(senior)
+        response = self.client.post(
+            f"/api/v1/manufacturing/compliance/registers/records/{assessment.id}/outcome/",
+            {"outcome": "Verified", "finding": "Looks good", "reason": "Checked."}, format="json",
+        )
+        self.assertEqual(response.status_code, 403, response.data)
+        assessment.refresh_from_db()
+        self.assertEqual(assessment.status, "Under review")
+
     def test_staff_can_bootstrap_first_head_and_senior_but_regular_users_cannot(self):
         head = User.objects.create_user("head-mfg@example.com", "Password-2026!")
         self.enable_mfa(head)
@@ -100,6 +117,34 @@ class ManufacturingReviewFixTests(APITestCase):
         }, format="json")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(current_role(senior), APPROVER)
+
+    def test_revoked_principal_can_be_replaced_and_requester_can_cancel_mistake(self):
+        previous = User.objects.create_user("previous-head@example.com", "Password-2026!")
+        self.enable_mfa(previous)
+        old_application = ProfessionalApplication.objects.create(
+            user=previous, role=HEAD, classification="Beldium compliance personnel",
+            institution="Beldium", jurisdiction="Nigeria", status="Revoked",
+        )
+        ProfessionalEligibilityRecord.objects.create(
+            application=old_application, user=previous, role=HEAD, jurisdiction="Nigeria",
+            status="Revoked", valid_until=timezone.localdate() + timedelta(days=30),
+            approver=self.staff, version=2, rationale="Revoked appointment.",
+        )
+        self.client.force_authenticate(self.staff)
+        endpoint = "/api/v1/manufacturing/compliance/professionals/bootstrap/"
+        requested = self.client.post(endpoint, {
+            "email": previous.email, "role": HEAD, "jurisdiction": "Nigeria",
+        }, format="json")
+        self.assertEqual(requested.status_code, 201, requested.data)
+        cancelled = self.client.post(
+            f"{endpoint}{requested.data['id']}/cancel/", format="json",
+        )
+        self.assertEqual(cancelled.status_code, 200, cancelled.data)
+        self.assertEqual(cancelled.data["status"], "Declined")
+        requested_again = self.client.post(endpoint, {
+            "email": previous.email, "role": HEAD, "jurisdiction": "Nigeria",
+        }, format="json")
+        self.assertEqual(requested_again.status_code, 201, requested_again.data)
 
     def test_register_record_ignores_requested_verified_status(self):
         head = User.objects.create_user("register-head@example.com", "Password-2026!")

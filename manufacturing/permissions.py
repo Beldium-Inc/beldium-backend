@@ -50,7 +50,7 @@ def professional_record(user, require_mfa=True):
     today = timezone.localdate()
     record = ProfessionalEligibilityRecord.objects.filter(user=user).select_related(
         "application", "supervisor"
-    ).order_by("-version", "-created_at").first()
+    ).order_by("-created_at", "-version").first()
     if not record or record.status not in {"Approved", "Conditionally approved"}:
         return None
     if record.valid_until and record.valid_until < today:
@@ -60,6 +60,28 @@ def professional_record(user, require_mfa=True):
         if not mfa.is_enabled(user):
             return None
     return record
+
+
+def latest_eligibility_records(*, role=None, user=None):
+    """Return each person's newest record for each role, across applications."""
+    records = ProfessionalEligibilityRecord.objects.select_related("application")
+    if role is not None:
+        records = records.filter(role=role)
+    if user is not None:
+        records = records.filter(user=user)
+    newest = {}
+    for record in records.order_by("-created_at", "-version", "-pk"):
+        newest.setdefault((record.user_id, record.role), record)
+    return list(newest.values())
+
+
+def active_principal_records(*, role=None, user=None, today=None):
+    today = today or timezone.localdate()
+    return [
+        record for record in latest_eligibility_records(role=role, user=user)
+        if record.status in {"Approved", "Conditionally approved"}
+        and (record.valid_until is None or record.valid_until >= today)
+    ]
 
 
 def current_role(user):
