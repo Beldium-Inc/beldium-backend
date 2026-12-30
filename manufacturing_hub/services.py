@@ -172,7 +172,7 @@ def step_refusal(appointment, journey, step, output=None):
         require_participation(appointment, "buyer")
         require_role(appointment, {"Institutional Administrator", "Inventory Manager", "Materials Controller", "Warehouse Coordinator", "Procurement Manager"})
         if ops.commitment_status != "Accepted" or discrepancy: return "Blocked: accepted commitment and resolved discrepancy required."
-        if ops.received: return "Shipment already received."
+        if ops.received >= ops.demand: return "Shipment has already been fully received."
     elif step == "plan":
         require_participation(appointment, "service")
         require_role(appointment, {"Institutional Administrator", "Plant Manager", "Production Manager", "Production Planning Manager", "Production Planning Officer"})

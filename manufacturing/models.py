@@ -97,7 +97,11 @@ class ManufacturingApplication(TimeStampedModel):
 
     class Meta:
         ordering = ["-received_at"]
-        constraints = [models.UniqueConstraint(models.functions.Lower("institution_name"), name="mfg_application_name_ci_unique")]
+        constraints = [models.UniqueConstraint(
+            models.functions.Lower("institution_name"),
+            condition=~Q(status__in=[ApplicationStatus.DECLINED, ApplicationStatus.WITHDRAWN]),
+            name="mfg_active_application_name_ci_unique",
+        )]
 
     def save(self, *args, **kwargs):
         if not self.reference:

@@ -89,7 +89,7 @@ class ApplicationView(APIView):
         audit_action(request.user, "Application outcome recorded", row.reference, previous, outcome, reason, {"version": row.version})
         if row.owner_id:
             ManufacturingNotification.objects.create(user=row.owner, title="Manufacturing application updated", detail=f"{row.reference}: {outcome}")
-        if outcome == "Additional information required" and row.source_hub_application_id:
+        if row.source_hub_application:
             publish_hub_event("eligibility", row, request.user, {
                 "value": outcome, "record": row.reference, "version": row.version,
                 "reason": reason,
@@ -209,6 +209,12 @@ class EvidenceRequestView(APIView):
             application.version += 1
             application.save(update_fields=["status", "version", "updated_at"])
             audit_action(request.user, "Manufacturing evidence requested", request_record.reference, previous, application.status, reason, {"application": application.reference, "deadline": due.isoformat(), "version": application.version})
+            if application.source_hub_application:
+                publish_hub_event("eligibility", application, request.user, {
+                    "value": application.status, "record": application.reference,
+                    "version": application.version, "reason": reason,
+                    "required_evidence": evidence, "deadline": due.isoformat(),
+                }, correlation_reference=request_record.reference)
             if application.owner_id:
                 ManufacturingNotification.objects.create(user=application.owner, title="Additional manufacturing information required", detail=reason)
         return Response(EvidenceRequestSerializer(request_record).data, status=status.HTTP_201_CREATED)

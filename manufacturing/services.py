@@ -45,7 +45,7 @@ STAGE_FIELDS = [
     {"authority", "authorityScope", "supervision"},
 ]
 ALLOWED_OUTCOMES = {
-    "applications": {"Intake review", "Accepted", "Assessment assigned", "Assessment in progress", "Additional information required", "Awaiting independent approval", "Withdrawn"},
+    "applications": {"Intake review", "Accepted", "Assessment assigned", "Assessment in progress", "Additional information required", "Awaiting independent approval", "Conditionally approved", "Restricted", "Deferred", "Declined", "Withdrawn"},
     "assessments": {"Under review", "Verified", "Additional information required", "Restricted"},
     "evidence": {"Under review", "Authenticated", "Independently corroborated", "Additional information required", "Rejected", "Expired", "Superseded"},
     "facilities": {"Under review", "Verified", "Restricted"}, "equipment": {"Under review", "Verified", "Restricted"},
@@ -117,13 +117,14 @@ def deliver_manufacturing_event(event_id):
         return False
     if event.delivery_attempts >= 5:
         return False
-    newer = ManufacturingIntegrationEvent.objects.filter(
+    older_undelivered = ManufacturingIntegrationEvent.objects.filter(
         event_type=event.event_type, record_reference=event.record_reference,
-        signature__gt="", record_version__gt=event.record_version,
+        signature__gt="", record_version__lt=event.record_version,
+        delivery_status__in=["pending", "failed"],
     ).exists()
-    if newer:
-        event.delivery_status = "superseded"
-        event.save(update_fields=["delivery_status", "updated_at"])
+    if older_undelivered:
+        # Preserve application decision order. A later information request must
+        # not erase an earlier decision that is still waiting for delivery.
         return False
     event.delivery_attempts += 1
     event.last_delivery_attempt_at = timezone.now()

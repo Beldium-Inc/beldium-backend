@@ -13,10 +13,11 @@ from manufacturing.models import ManufacturingApplication, ManufacturingIntegrat
 from manufacturing.services import audit_action, publish_hub_event
 from manufacturing.tasks import retry_integration_events
 from manufacturing_hub.models import (
-    HubAppointment, HubContext, HubDecision, HubJourney, ManufacturingInstitution,
-    InstitutionApplication,
+    HubAppointment, HubContext, HubDecision, HubFacility, HubJourney,
+    ManufacturingInstitution, InstitutionApplication, ProfessionalApplication,
 )
 from manufacturing_hub.services import integration_signature
+from manufacturing_hub.views import current_institution_application
 from organisations.models import (
     JoinRequest, MembershipRole, Organisation, OrganisationMembership, OrganisationType,
 )
@@ -97,6 +98,28 @@ class ManufacturingHubComplianceEventTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         hub_application.refresh_from_db()
         self.assertEqual(hub_application.status, "Additional information required")
+        declined = dict(envelope)
+        declined.update({
+            "eventId": "f1109000-4d2c-4dc2-8abf-000000000002",
+            "recordVersion": 4,
+            "idempotencyKey": "declined-application-1",
+            "time": timezone.now().isoformat(),
+            "payload": {"value": "Declined", "reason": "Evidence did not satisfy the requirement."},
+        })
+        body = json.dumps(declined, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        response = APIClient().generic(
+            "POST", urlparse(settings.MANUFACTURING_HUB_INTEGRATION_URL).path + "/eligibility/",
+            data=body, content_type="application/json",
+            HTTP_X_BELDIUM_SIGNATURE=integration_signature(declined),
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        hub_application.refresh_from_db()
+        self.assertEqual(hub_application.status, "Declined")
+        self.assertIsNone(current_institution_application(self.institution))
+        retry_application = InstitutionApplication.objects.create(
+            institution=self.institution, applicant=self.actor, path="existing",
+        )
+        self.assertEqual(current_institution_application(self.institution), retry_application)
 
 
     def test_failed_event_delivery_is_recorded_without_discarding_the_event(self):
@@ -147,7 +170,7 @@ class ManufacturingHubComplianceEventTests(TestCase):
         self.assertEqual(result, {"attempted": 0, "delivered": 0, "failed": 0})
         self.assertEqual(ManufacturingIntegrationEvent.objects.filter(delivery_status="pending").count(), 1)
 
-    def test_newer_eligibility_decision_supersedes_failed_older_decision(self):
+    def test_failed_eligibility_decision_is_delivered_before_followup_information(self):
         with patch("manufacturing.services.urlopen", side_effect=OSError("Hub unavailable")):
             with self.captureOnCommitCallbacks(execute=True):
                 older = publish_hub_event(
@@ -185,13 +208,12 @@ class ManufacturingHubComplianceEventTests(TestCase):
             with self.captureOnCommitCallbacks(execute=True):
                 newer = publish_hub_event(
                     "eligibility", self.application, self.actor,
-                    {"value": "Restricted", "record": "MER-NEW"},
+                    {"value": "Additional information required", "record": "MER-NEW"},
                 )
         self.institution.refresh_from_db()
-        self.assertEqual(self.institution.eligibility, "Restricted")
+        self.assertEqual(newer.delivery_status, "pending")
 
-        # Bypass the compliance outbox's stale-event guard to verify that the
-        # Hub itself also refuses an older delivery in a worker race.
+        # The older failed decision remains valid and can be delivered first.
         response = client.generic(
             "POST", urlparse(settings.MANUFACTURING_HUB_INTEGRATION_URL).path + "/eligibility/",
             data=json.dumps(older.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
@@ -199,15 +221,17 @@ class ManufacturingHubComplianceEventTests(TestCase):
             HTTP_X_BELDIUM_SIGNATURE=older.signature,
         )
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertTrue(response.data["superseded"])
+        self.assertFalse(response.data.get("superseded", False))
         self.institution.refresh_from_db()
-        self.assertEqual(self.institution.eligibility, "Restricted")
-        result = retry_integration_events.run()
+        self.assertEqual(self.institution.eligibility, "Conditional")
+        with patch("manufacturing.services.urlopen", side_effect=send_to_hub):
+            result = retry_integration_events.run()
         older.refresh_from_db()
         newer.refresh_from_db()
-        self.assertEqual(older.delivery_status, "superseded")
+        self.assertEqual(older.delivery_status, "delivered")
         self.assertEqual(newer.delivery_status, "delivered")
-        self.assertEqual(result["attempted"], 0)
+        self.assertEqual(result["attempted"], 2)
+        self.assertEqual(result["delivered"], 2)
 
     def test_exhausted_delivery_notifies_active_staff(self):
         with patch("manufacturing.services.urlopen", side_effect=OSError("Hub unavailable")):
@@ -248,6 +272,78 @@ class ManufacturingHubSectionFourTests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(self.user)
 
+    def test_partial_receipts_accumulate_until_the_commitment_is_received(self):
+        self.appointment.role = "Warehouse Coordinator"
+        self.appointment.save(update_fields=["role", "updated_at"])
+        self.journey.commitment_status = "Accepted"
+        self.journey.save(update_fields=["commitment_status", "updated_at"])
+        url = f"/api/v1/manufacturing/hub/journeys/{self.journey.reference}/steps/"
+
+        first = self.client.post(url, {"step": "receive", "received": "4"}, format="json")
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(str(first.data["received"]), "4.000")
+        second = self.client.post(url, {"step": "receive", "received": "6"}, format="json")
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(str(second.data["received"]), "10.000")
+        excess = self.client.post(url, {"step": "receive", "received": "1"}, format="json")
+        self.assertEqual(excess.status_code, 400)
+
+    def test_withdrawn_returned_application_can_be_replaced_and_submitted(self):
+        from manufacturing.models import ManufacturingApplication
+
+        admin = User.objects.create_user("resubmit-admin@example.com", "Password-2026!", portal="manufacturing")
+        OrganisationMembership.objects.create(
+            organisation=self.organisation, user=admin, role=MembershipRole.OWNER, is_active=True,
+        )
+        appointment = HubAppointment.objects.create(
+            institution=self.institution, user=admin, role="Institutional Administrator", status="Approved",
+        )
+        HubContext.objects.create(user=admin, appointment=appointment)
+        hub_application = InstitutionApplication.objects.create(
+            institution=self.institution, applicant=admin, path="existing",
+            status="Additional information required", stage=16,
+        )
+        desk_application = ManufacturingApplication.objects.create(
+            organisation=self.organisation, institution_name=self.organisation.name,
+            location="Lagos", classification="Manufacturer", status="Additional information required",
+            source_hub_application=hub_application.id,
+        )
+        client = APIClient()
+        client.force_authenticate(admin)
+
+        reopened = client.post("/api/v1/manufacturing/hub/applications/institution/reopen/", {}, format="json")
+        self.assertEqual(reopened.status_code, 200, reopened.data)
+        withdrawn = client.post("/api/v1/manufacturing/hub/applications/institution/withdraw/", {}, format="json")
+        self.assertEqual(withdrawn.status_code, 200, withdrawn.data)
+        desk_application.refresh_from_db()
+        self.assertEqual(desk_application.status, "Withdrawn")
+
+        created = client.post(
+            "/api/v1/manufacturing/hub/applications/institution/",
+            {"path": "existing", "organisation_id": str(self.organisation.id)}, format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        replacement_id = created.data["application"]["id"]
+        self.assertNotEqual(replacement_id, str(hub_application.id))
+        replacement = InstitutionApplication.objects.get(pk=replacement_id)
+        replacement.answers = {str(i): {"completed": True} for i in range(17)}
+        replacement.documents = [
+            {"category": category, "reference": f"DOC-{i}", "issuer": "Test issuer",
+             "issued": "2026-01-01", "expiry": "2027-01-01", "version": 1}
+            for i, category in enumerate((
+                "Corporate registration", "Representative authority", "Facility evidence",
+                "Regulatory evidence", "Quality evidence", "Finance / insurance evidence",
+            ))
+        ]
+        replacement.stage, replacement.declared = 17, True
+        replacement.save(update_fields=["answers", "documents", "stage", "declared", "updated_at"])
+        submitted = client.post(
+            "/api/v1/manufacturing/hub/applications/institution/submit/",
+            {"declared": True}, format="json",
+        )
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        self.assertEqual(ManufacturingApplication.objects.filter(organisation=self.organisation).count(), 2)
+
     def test_partial_deliveries_can_be_recorded_until_full_dispatch_is_accepted(self):
         url = f"/api/v1/manufacturing/hub/journeys/{self.journey.reference}/steps/"
         first = self.client.post(url, {"step": "delivery", "quantity": "4"}, format="json")
@@ -263,7 +359,7 @@ class ManufacturingHubSectionFourTests(TestCase):
         repeated = self.client.post(url, {"step": "delivery", "quantity": "1"}, format="json")
         self.assertEqual(repeated.status_code, 400)
 
-    def test_join_request_approval_creates_the_selected_hub_access(self):
+    def test_manufacturing_join_must_complete_professional_application_before_role_access(self):
         institution_org = Organisation.objects.create(
             name="Joinable Manufacturer", organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
         )
@@ -292,12 +388,65 @@ class ManufacturingHubSectionFourTests(TestCase):
             {"decision": "approved", "role": MembershipRole.MEMBER}, format="json",
         )
         self.assertEqual(decided.status_code, 200, decided.data)
-        self.assertTrue(HubAppointment.objects.filter(
-            institution=institution, user=joiner, role="Production Manager", status="Approved",
-        ).exists())
-        context = join_client.get("/api/v1/manufacturing/hub/context/")
-        self.assertEqual(context.status_code, 200, context.data)
-        self.assertEqual(context.data["role"], "Production Manager")
+        self.assertFalse(HubAppointment.objects.filter(institution=institution, user=joiner, status="Approved").exists())
+        self.assertFalse(OrganisationMembership.objects.filter(organisation=institution_org, user=joiner, is_active=True).exists())
+        professional = ProfessionalApplication.objects.get(institution=institution, user=joiner)
+        self.assertEqual(professional.role, "Production Manager")
+        self.assertEqual(professional.status, "Draft")
+
+        facility = HubFacility.objects.create(institution=institution, name="Main Plant", location="Lagos")
+        stages = [
+            {"name": "New Operator", "contact": "new-operator@example.com", "identity": "ID-1"},
+            {"appointment": "Offer", "department": "Production", "designation": "Manager", "employment": "Full time", "date": "2026-12-01"},
+            {"role": "Production Manager", "responsibilities": "Production oversight"},
+            {"school": "Example University", "qualification": "BEng", "date": "2020-01-01"},
+            {"body": "Engineering Council", "ref": "REG-1", "status": "Active"},
+            {"years": "3", "experience": "Production"},
+            {"process": "Assembly", "material": "Lithium", "evidence": "EXP-1"},
+            {"facility": facility.reference, "line": "LINE-1"},
+            {"activities": "Production planning", "limits": "Plant"},
+        ]
+        for number_, fields in enumerate(stages, 1):
+            response = join_client.patch(
+                f"/api/v1/manufacturing/hub/professionals/stages/{number_}/",
+                {"application": str(professional.id), "fields": fields}, format="json",
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+        for category in ("Appointment", "Identity", "Technical qualification", "Competency evidence"):
+            response = join_client.post(
+                "/api/v1/manufacturing/hub/professionals/documents/",
+                {"application": str(professional.id), "category": category, "reference": f"DOC-{category}",
+                 "issuer": "Example issuer", "issued": "2026-01-01", "expiry": "2027-01-01"},
+                format="json",
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+        response = join_client.patch(
+            "/api/v1/manufacturing/hub/professionals/stages/10/",
+            {"application": str(professional.id), "fields": {}}, format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        response = join_client.patch(
+            "/api/v1/manufacturing/hub/professionals/stages/11/",
+            {"application": str(professional.id), "declared": True}, format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        submitted = join_client.post(
+            "/api/v1/manufacturing/hub/professionals/submit/",
+            {"application": str(professional.id), "declared": True}, format="json",
+        )
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+
+        admin_appointment = HubAppointment.objects.create(
+            institution=institution, user=admin, role="Institutional Administrator", status="Approved",
+        )
+        HubContext.objects.update_or_create(user=admin, defaults={"appointment": admin_appointment})
+        approved = admin_client.post(
+            f"/api/v1/manufacturing/hub/professionals/{professional.id}/decision/",
+            {"outcome": "Approved", "reason": "Application complete."}, format="json",
+        )
+        self.assertEqual(approved.status_code, 200, approved.data)
+        self.assertTrue(HubAppointment.objects.filter(institution=institution, user=joiner, role="Production Manager", status="Approved").exists())
+        self.assertTrue(OrganisationMembership.objects.filter(organisation=institution_org, user=joiner, is_active=True).exists())
 
     def test_duplicate_institution_name_returns_clear_validation_error(self):
         duplicate = Organisation.objects.create(

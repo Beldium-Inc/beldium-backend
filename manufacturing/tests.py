@@ -1,7 +1,9 @@
 from datetime import timedelta
+from unittest.mock import patch
+from urllib.parse import urlparse
 
 from django.utils import timezone
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from accounts import totp
 from accounts.models import AuthenticatorDevice, User
@@ -11,6 +13,8 @@ from manufacturing.models import (
     ProfessionalEligibilityRecord, ProfessionalInvitation, RegisterRecord,
 )
 from manufacturing.permissions import APPROVER, HEAD, MONITORING, current_role
+from manufacturing_hub.models import InstitutionApplication, ManufacturingInstitution
+from organisations.models import Organisation, OrganisationType
 
 
 class ManufacturingReviewFixTests(APITestCase):
@@ -37,6 +41,101 @@ class ManufacturingReviewFixTests(APITestCase):
             valid_until=timezone.localdate() + timedelta(days=60), approver=self.staff,
             version=application.version, rationale="Test appointment.",
         )
+
+    def test_evidence_request_is_delivered_to_the_linked_hub_application(self):
+        self.enable_mfa(self.staff)
+        self.grant_role(self.staff, HEAD)
+        organisation = Organisation.objects.create(
+            name="Linked Hub Manufacturer", organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
+        )
+        institution = ManufacturingInstitution.objects.create(organisation=organisation)
+        hub_application = InstitutionApplication.objects.create(
+            institution=institution, applicant=self.applicant, path="new", status="Pending independent assessment",
+        )
+        self.application.organisation = organisation
+        self.application.source_hub_application = hub_application.id
+        self.application.save(update_fields=["organisation", "source_hub_application", "updated_at"])
+
+        self.client.force_authenticate(self.staff)
+
+        def deliver(request, timeout):
+            response = APIClient().generic(
+                "POST", urlparse(request.full_url).path, data=request.data,
+                content_type="application/json",
+                HTTP_X_BELDIUM_SIGNATURE=request.get_header("X-beldium-signature"),
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+
+            class Result:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+            return Result()
+
+        with patch("manufacturing.services.urlopen", side_effect=deliver):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(
+                    f"/api/v1/manufacturing/compliance/applications/{self.application.id}/evidence-requests/",
+                    {"reason": "Please clarify the facility evidence.", "required_evidence": ["Facility evidence"],
+                     "deadline": (timezone.localdate() + timedelta(days=14)).isoformat()}, format="json",
+                )
+        self.assertEqual(response.status_code, 201, response.data)
+        hub_application.refresh_from_db()
+        self.assertEqual(hub_application.status, "Additional information required")
+
+    def test_declined_compliance_decision_updates_hub_and_allows_a_new_application(self):
+        self.enable_mfa(self.staff)
+        self.grant_role(self.staff, HEAD)
+        organisation = Organisation.objects.create(
+            name="Reapplying Hub Manufacturer", organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
+        )
+        institution = ManufacturingInstitution.objects.create(organisation=organisation)
+        hub_application = InstitutionApplication.objects.create(
+            institution=institution, applicant=self.applicant, path="new",
+            status="Pending independent assessment",
+        )
+        self.application.organisation = organisation
+        self.application.source_hub_application = hub_application.id
+        self.application.save(update_fields=["organisation", "source_hub_application", "updated_at"])
+        self.client.force_authenticate(self.staff)
+
+        def deliver(request, timeout):
+            response = APIClient().generic(
+                "POST", urlparse(request.full_url).path, data=request.data,
+                content_type="application/json",
+                HTTP_X_BELDIUM_SIGNATURE=request.get_header("X-beldium-signature"),
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+
+            class Result:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+            return Result()
+
+        with patch("manufacturing.services.urlopen", side_effect=deliver):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(
+                    f"/api/v1/manufacturing/compliance/applications/{self.application.id}/outcome/",
+                    {"outcome": "Declined", "reason": "Required evidence is incomplete."}, format="json",
+                )
+        self.assertEqual(response.status_code, 200, response.data)
+        hub_application.refresh_from_db()
+        self.assertEqual(hub_application.status, "Declined")
+        replacement = InstitutionApplication.objects.create(
+            institution=institution, applicant=self.applicant, path="existing",
+        )
+        self.assertEqual(replacement.status, "Draft")
 
     def test_senior_approver_can_open_application_eligibility(self):
         senior = User.objects.create_user("senior-mfg@example.com", "Password-2026!")

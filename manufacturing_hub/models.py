@@ -61,6 +61,8 @@ class InstitutionApplication(TimeStampedModel):
         APPROVED = "Approved", "Approved"
         CONDITIONAL = "Conditionally approved", "Conditionally approved"
         SUSPENDED = "Suspended", "Suspended"
+        DEFERRED = "Deferred", "Deferred"
+        DECLINED = "Declined", "Declined"
         WITHDRAWN = "Withdrawn", "Withdrawn"
 
     class Path(models.TextChoices):

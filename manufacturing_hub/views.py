@@ -357,6 +357,12 @@ class InstitutionApplicationView(APIView):
             raise ValidationError("Only a draft application can be withdrawn.")
         row.status = "Withdrawn"
         row.save(update_fields=["status", "updated_at"])
+        from manufacturing.models import ManufacturingApplication
+        desk_application = ManufacturingApplication.objects.filter(source_hub_application=row.id).first()
+        if desk_application and desk_application.status not in {"Declined", "Withdrawn"}:
+            desk_application.status = "Withdrawn"
+            desk_application.version += 1
+            desk_application.save(update_fields=["status", "version", "updated_at"])
         record_action(appointment, request.user, "Institutional application withdrawn", row.reference, "Draft", "Withdrawn")
         return Response(application_data(row))
 
@@ -545,12 +551,20 @@ class HubProfessionalApplicationView(APIView):
             row.stage = 9
         row.save(update_fields=["status", "admin_approved_by", "admin_approved_at", "stage", "updated_at"])
         if outcome == "Approved":
-            HubAppointment.objects.create(
+            appointment_row, _ = HubAppointment.objects.update_or_create(
                 institution=appointment.institution, user=row.user, professional_application=row, role=row.role,
-                facility=row.facility, line_reference=row.line_reference,
-                delegated_authority=row.answers.get("8", {}).get("activities", "").split(","),
-                status="Approved", approved_by=request.user, approved_at=timezone.now(),
+                defaults={"facility": row.facility, "line_reference": row.line_reference,
+                "delegated_authority": row.answers.get("8", {}).get("activities", "").split(","),
+                "status": "Approved", "approved_by": request.user, "approved_at": timezone.now()},
             )
+            from organisations.models import MembershipRole, OrganisationMembership
+            OrganisationMembership.objects.update_or_create(
+                organisation=appointment.institution.organisation, user=row.user,
+                defaults={"role": MembershipRole.MEMBER, "title": row.role,
+                          "is_active": True, "suspended_at": None,
+                          "approved_by": request.user, "approved_at": timezone.now()},
+            )
+            HubContext.objects.update_or_create(user=row.user, defaults={"appointment": appointment_row})
         record_action(appointment, request.user, "Manufacturing Hub appointment decided", row.reference, previous, outcome, {"reason": reason, "role": row.role})
         return Response(professional_data(row))
 
@@ -656,10 +670,12 @@ class HubJourneyView(APIView):
             row.commitment_status, row.reserved = "Accepted", row.demand
             row.commitment_reference = row.commitment_reference or "COM-" + row.reference
         elif step == "receive":
-            received = number(request.data.get("received", row.demand), "received")
-            if received <= 0 or received > row.demand:
-                raise ValidationError({"received": "Received quantity must be positive and cannot exceed the commitment."})
-            row.received, row.lot_reference = received, row.lot_reference or "LOT-" + row.reference
+            received = number(request.data.get("received", row.demand - row.received), "received")
+            remaining = row.demand - row.received
+            if received <= 0 or received > remaining:
+                raise ValidationError({"received": f"Received quantity must be positive and cannot exceed the remaining {remaining} tonnes."})
+            row.received += received
+            row.lot_reference = row.lot_reference or "LOT-" + row.reference
         elif step == "plan":
             row.planned, row.order_status = True, "Planned"
             row.order_reference = row.order_reference or "ORD-" + row.reference
@@ -890,7 +906,7 @@ class HubIntegrationView(APIView):
             HubIntegrationInbox.objects.create(event_id=event_id, source=source, idempotency_key=key, schema_version=schema, payload_hash=payload_hash)
             if kind in {"eligibility", "buyer", "finance", "insurance"}:
                 value = str(payload.get("value", "")).strip()
-                allowed = {"eligibility": {"Approved", "Conditionally approved", "Restricted", "Deferred", "Declined", "Verified", "Additional information required"}, "buyer": {"Verified", "Restricted"}, "finance": {"Approved", "Restricted"}, "insurance": {"Covered", "Restricted"}}[kind]
+                allowed = {"eligibility": {"Approved", "Conditionally approved", "Restricted", "Deferred", "Declined", "Verified", "Additional information required", "Awaiting independent approval", "Accepted", "Intake review", "Assessment assigned", "Assessment in progress", "Withdrawn"}, "buyer": {"Verified", "Restricted"}, "finance": {"Approved", "Restricted"}, "insurance": {"Covered", "Restricted"}}[kind]
                 if value not in allowed:
                     raise ValidationError({"payload.value": "The decision value is not supported."})
                 source_application = ""
@@ -911,22 +927,49 @@ class HubIntegrationView(APIView):
                         return Response({"accepted": True, "superseded": True})
                 raw_value = value
                 if kind == "eligibility":
-                    if raw_value == "Additional information required":
-                        from manufacturing.models import ManufacturingApplication
-                        desk_application = get_object_or_404(ManufacturingApplication, reference=source_application, organisation=institution.organisation)
+                    from manufacturing.models import ManufacturingApplication
+                    desk_application = get_object_or_404(ManufacturingApplication, reference=source_application, organisation=institution.organisation)
+                    if desk_application.source_hub_application:
                         app = get_object_or_404(InstitutionApplication, pk=desk_application.source_hub_application, institution=institution)
-                        app.status = "Additional information required"
+                        app_status = {
+                            "Approved": "Approved",
+                            "Verified": "Approved",
+                            "Accepted": "Pending independent assessment",
+                            "Intake review": "Pending independent assessment",
+                            "Assessment assigned": "Pending independent assessment",
+                            "Assessment in progress": "Pending independent assessment",
+                            "Conditionally approved": "Conditionally approved",
+                            "Restricted": "Suspended",
+                            "Deferred": "Deferred",
+                            "Declined": "Declined",
+                            "Additional information required": "Additional information required",
+                            "Awaiting independent approval": "Pending independent assessment",
+                            "Withdrawn": "Withdrawn",
+                        }[raw_value]
+                        app.status = app_status
                         app.version += 1
                         app.save(update_fields=["status", "version", "updated_at"])
-                    else:
-                        value = "Verified" if raw_value in {"Approved", "Verified"} else "Conditional" if raw_value == "Conditionally approved" else "Restricted"
-                        institution.eligibility = value
-                        if value == "Verified":
+                    eligibility_value = {
+                        "Approved": "Verified", "Verified": "Verified",
+                        "Conditionally approved": "Conditional",
+                        "Restricted": "Restricted", "Deferred": "Restricted", "Declined": "Restricted",
+                    }.get(raw_value)
+                    value = eligibility_value or raw_value
+                    if eligibility_value:
+                        institution.eligibility = eligibility_value
+                        if eligibility_value == "Verified":
                             institution.confirmed_model = institution.requested_model
                 elif kind == "buyer": institution.buyer_eligibility = value
                 elif kind == "finance": institution.purchasing_capacity = value
                 else: institution.insurance_coverage = value
-                update_fields = (["updated_at"] if kind == "eligibility" and raw_value == "Additional information required" else ["eligibility", "confirmed_model", "updated_at"] if kind == "eligibility" else [{"buyer": "buyer_eligibility", "finance": "purchasing_capacity", "insurance": "insurance_coverage"}[kind], "updated_at"])
+                if kind == "eligibility":
+                    update_fields = ["updated_at"]
+                    if eligibility_value:
+                        update_fields.append("eligibility")
+                        if eligibility_value == "Verified":
+                            update_fields.append("confirmed_model")
+                else:
+                    update_fields = [{"buyer": "buyer_eligibility", "finance": "purchasing_capacity", "insurance": "insurance_coverage"}[kind], "updated_at"]
                 institution.save(update_fields=update_fields)
                 version = (institution.decision_history.filter(kind=kind).order_by("-version").values_list("version", flat=True).first() or 0) + 1
                 history_payload = dict(payload)
