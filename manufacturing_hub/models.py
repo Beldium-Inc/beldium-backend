@@ -251,6 +251,7 @@ class HubJourney(TimeStampedModel):
     released = models.DecimalField(max_digits=14, decimal_places=3, default=0)
     quality = models.CharField(max_length=30, default="Not tested")
     dispatched = models.DecimalField(max_digits=14, decimal_places=3, default=0)
+    delivered_quantity = models.DecimalField(max_digits=14, decimal_places=3, default=0)
     delivered = models.BooleanField(default=False)
     settled = models.BooleanField(default=False)
     order_status = models.CharField(max_length=30, default="Not started")

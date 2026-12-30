@@ -216,11 +216,12 @@ def step_refusal(appointment, journey, step, output=None):
         require_participation(appointment, "buyer")
         require_role(appointment, {"Institutional Administrator", "Managing Director", "Procurement Manager", "Authorised Commercial Signatory"})
         if ops.dispatched <= 0: return "Dispatch required before delivery acceptance."
+        if ops.delivered: return "The full dispatched quantity has already been accepted."
     elif step == "settle":
         require_participation(appointment, "buyer")
         require_role(appointment, {"Institutional Administrator", "Managing Director", "Finance Director", "Finance Manager", "Treasury Officer", "Financial Controller", "Commercial Manager", "Authorised Commercial Signatory"})
         if appointment.role == "Quality Assurance Manager": return "Quality Assurance Managers cannot settle a transaction."
-        if not ops.delivered or discrepancy: return "Blocked: accepted delivery and discrepancy clearance required."
+        if not ops.delivered or discrepancy: return "Blocked: full accepted delivery and discrepancy clearance required."
         if ops.settled: return "Settlement is already recorded."
     else:
         raise ValidationError({"step": "Unknown manufacturing workflow step."})

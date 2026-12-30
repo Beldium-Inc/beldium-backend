@@ -112,6 +112,13 @@ def professional_audit(row, actor, action, previous="", new="", details=None):
     )
 
 
+def current_institution_application(institution):
+    return InstitutionApplication.objects.filter(
+        institution=institution,
+        status__in=["Draft", "Pending independent assessment", "Additional information required"],
+    ).order_by("-created_at").first()
+
+
 class HubContextView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -148,16 +155,22 @@ class InstitutionApplicationView(APIView):
             raise ValidationError({"path": "Choose new, existing or join."})
         if path == "join":
             from organisations.models import JoinRequest, MembershipRole, Organisation, normalise_join_code
+            hub_role = str(request.data.get("hub_role", request.data.get("job_title", ""))).strip()
             code = normalise_join_code(request.data.get("join_code", ""))
             organisation = Organisation.objects.filter(join_code__iexact=code).first()
             if not code or not organisation or not (organisation.organisation_type == "manufacturing_institution" or hasattr(organisation, "manufacturing_hub_profile")):
                 raise ValidationError({"join_code": "This is not an active Manufacturing Hub institution join code."})
             if organisation.memberships.filter(user=request.user, is_active=True).exists():
                 raise ValidationError("You already belong to this institution.")
+            if hub_role not in HUB_ROLES:
+                raise ValidationError({"hub_role": "Choose your Manufacturing Hub role so the institution can review your access request."})
             row, created = JoinRequest.objects.get_or_create(
                 organisation=organisation, requester=request.user, status="pending",
-                defaults={"requested_role": MembershipRole.MEMBER, "justification": "Manufacturing Hub membership request"},
+                defaults={"requested_role": MembershipRole.MEMBER, "job_title": hub_role, "justification": "Manufacturing Hub membership request"},
             )
+            if not created and row.job_title != hub_role:
+                row.job_title = hub_role
+                row.save(update_fields=["job_title", "updated_at"])
             return Response({"join_request_id": str(row.id), "status": row.status}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
         from organisations.models import MembershipRole, Organisation, OrganisationMembership, OrganisationType
@@ -168,11 +181,17 @@ class InstitutionApplicationView(APIView):
                 registration = str(request.data.get("registration_number", "")).strip()
                 if not name or not registration:
                     raise ValidationError("Institution name and corporate registration number are required.")
-                org = Organisation.objects.create(
-                    name=name, organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
-                    country=country, registration_number=registration,
-                    address=str(request.data.get("address", "")).strip(),
-                )
+                if Organisation.objects.filter(name__iexact=name).exists():
+                    raise ValidationError({"name": "An institution with this name already exists. Choose the existing institution path or contact its administrator."})
+                try:
+                    with transaction.atomic():
+                        org = Organisation.objects.create(
+                            name=name, organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
+                            country=country, registration_number=registration,
+                            address=str(request.data.get("address", "")).strip(),
+                        )
+                except IntegrityError:
+                    raise ValidationError({"name": "An institution with this name or registration number already exists. Choose the existing institution path or contact its administrator."})
                 membership = OrganisationMembership.objects.create(
                     organisation=org, user=request.user, role=MembershipRole.OWNER, is_active=True,
                     approved_by=request.user, approved_at=timezone.now(),
@@ -184,7 +203,7 @@ class InstitutionApplicationView(APIView):
                     raise PermissionDenied("An active institution administrator must request the manufacturing sector extension.")
                 org = organisation
             institution, _ = ManufacturingInstitution.objects.get_or_create(organisation=org)
-            application = institution.applications.filter(status__in=["Draft", "Pending independent assessment", "Additional information required"]).first()
+            application = current_institution_application(institution)
             if not application:
                 application = InstitutionApplication.objects.create(institution=institution, applicant=request.user, path=path)
             if not HubAppointment.objects.filter(institution=institution, user=request.user, role="Institutional Administrator", status="Approved").exists():
@@ -201,7 +220,9 @@ class InstitutionApplicationView(APIView):
     def patch(self, request):
         appointment = current_context(request.user)
         require_role(appointment, {"Institutional Administrator"})
-        row = get_object_or_404(InstitutionApplication, institution=appointment.institution)
+        row = current_institution_application(appointment.institution)
+        if not row:
+            raise NotFound("No open institution application was found.")
         editable_application(row)
         stage_number = request.data.get("stage")
         try:
@@ -248,7 +269,9 @@ class InstitutionApplicationView(APIView):
     def add_document(self, request):
         appointment = current_context(request.user)
         require_role(appointment, {"Institutional Administrator"})
-        row = get_object_or_404(InstitutionApplication, institution=appointment.institution)
+        row = current_institution_application(appointment.institution)
+        if not row:
+            raise NotFound("No open institution application was found.")
         editable_application(row)
         category = str(request.data.get("category", "")).strip()
         document_ref = str(request.data.get("reference", "")).strip()
@@ -268,7 +291,9 @@ class InstitutionApplicationView(APIView):
     def submit(self, request):
         appointment = current_context(request.user)
         require_role(appointment, {"Institutional Administrator"})
-        row = get_object_or_404(InstitutionApplication, institution=appointment.institution)
+        row = current_institution_application(appointment.institution)
+        if not row:
+            raise NotFound("No open institution application was found.")
         editable_application(row)
         if request.data.get("declared") is not True:
             raise ValidationError({"declared": "Tick the declaration before submission."})
@@ -312,7 +337,9 @@ class InstitutionApplicationView(APIView):
     def reopen(self, request):
         appointment = current_context(request.user)
         require_role(appointment, {"Institutional Administrator"})
-        row = get_object_or_404(InstitutionApplication, institution=appointment.institution)
+        row = current_institution_application(appointment.institution)
+        if not row:
+            raise NotFound("No open institution application was found.")
         if row.status != "Additional information required":
             raise ValidationError("Only a returned application can be reopened.")
         row.status, row.stage = "Draft", 16
@@ -323,7 +350,9 @@ class InstitutionApplicationView(APIView):
     def withdraw(self, request):
         appointment = current_context(request.user)
         require_role(appointment, {"Institutional Administrator"})
-        row = get_object_or_404(InstitutionApplication, institution=appointment.institution)
+        row = current_institution_application(appointment.institution)
+        if not row:
+            raise NotFound("No open institution application was found.")
         if row.status != "Draft":
             raise ValidationError("Only a draft application can be withdrawn.")
         row.status = "Withdrawn"
@@ -581,6 +610,7 @@ class HubJourneyView(APIView):
             "allocated": row.allocated, "consumed": row.consumed, "output": row.output,
             "quality": row.quality, "released": row.released, "dispatched": row.dispatched,
             "delivered": row.delivered, "settled": row.settled, "order_status": row.order_status,
+            "delivered_quantity": row.delivered_quantity,
             "hold": row.hold, "planned": row.planned, "reserved": row.reserved,
             "references": {key: getattr(row, key) for key in (
                 "demand_reference", "rfq_reference", "commitment_reference", "lot_reference",
@@ -652,7 +682,13 @@ class HubJourneyView(APIView):
         elif step == "dispatch":
             row.dispatched, row.dispatch_reference = row.released, row.dispatch_reference or "DSP-" + row.reference
         elif step == "delivery":
-            row.delivered, row.delivery_reference = True, row.delivery_reference or "DEL-" + row.reference
+            quantity = number(request.data.get("quantity"), "quantity")
+            remaining = row.dispatched - row.delivered_quantity
+            if quantity <= 0 or quantity > remaining:
+                raise ValidationError({"quantity": f"Enter a delivery quantity above zero and no greater than the remaining {remaining} tonnes."})
+            row.delivered_quantity += quantity
+            row.delivered = row.delivered_quantity >= row.dispatched
+            row.delivery_reference = row.delivery_reference or "DEL-" + row.reference
         elif step == "settle":
             row.settled, row.settlement_reference = True, row.settlement_reference or "SET-" + row.reference
         update_fields = [f.name for f in row._meta.fields if f.name not in {"id", "created_at", "updated_at", "institution", "facility"}]
@@ -854,7 +890,7 @@ class HubIntegrationView(APIView):
             HubIntegrationInbox.objects.create(event_id=event_id, source=source, idempotency_key=key, schema_version=schema, payload_hash=payload_hash)
             if kind in {"eligibility", "buyer", "finance", "insurance"}:
                 value = str(payload.get("value", "")).strip()
-                allowed = {"eligibility": {"Approved", "Conditionally approved", "Restricted", "Deferred", "Declined", "Verified"}, "buyer": {"Verified", "Restricted"}, "finance": {"Approved", "Restricted"}, "insurance": {"Covered", "Restricted"}}[kind]
+                allowed = {"eligibility": {"Approved", "Conditionally approved", "Restricted", "Deferred", "Declined", "Verified", "Additional information required"}, "buyer": {"Verified", "Restricted"}, "finance": {"Approved", "Restricted"}, "insurance": {"Covered", "Restricted"}}[kind]
                 if value not in allowed:
                     raise ValidationError({"payload.value": "The decision value is not supported."})
                 source_application = ""
@@ -873,13 +909,25 @@ class HubIntegrationView(APIView):
                             prior_versions.append(int(decision.payload.get("_source_version", 0)))
                     if prior_versions and source_version <= max(prior_versions):
                         return Response({"accepted": True, "superseded": True})
+                raw_value = value
                 if kind == "eligibility":
-                    value = "Verified" if value in {"Approved", "Verified"} else "Conditional" if value == "Conditionally approved" else "Restricted"
-                    institution.eligibility = value
+                    if raw_value == "Additional information required":
+                        from manufacturing.models import ManufacturingApplication
+                        desk_application = get_object_or_404(ManufacturingApplication, reference=source_application, organisation=institution.organisation)
+                        app = get_object_or_404(InstitutionApplication, pk=desk_application.source_hub_application, institution=institution)
+                        app.status = "Additional information required"
+                        app.version += 1
+                        app.save(update_fields=["status", "version", "updated_at"])
+                    else:
+                        value = "Verified" if raw_value in {"Approved", "Verified"} else "Conditional" if raw_value == "Conditionally approved" else "Restricted"
+                        institution.eligibility = value
+                        if value == "Verified":
+                            institution.confirmed_model = institution.requested_model
                 elif kind == "buyer": institution.buyer_eligibility = value
                 elif kind == "finance": institution.purchasing_capacity = value
                 else: institution.insurance_coverage = value
-                institution.save(update_fields=["eligibility" if kind == "eligibility" else {"buyer": "buyer_eligibility", "finance": "purchasing_capacity", "insurance": "insurance_coverage"}[kind], "updated_at"])
+                update_fields = (["updated_at"] if kind == "eligibility" and raw_value == "Additional information required" else ["eligibility", "confirmed_model", "updated_at"] if kind == "eligibility" else [{"buyer": "buyer_eligibility", "finance": "purchasing_capacity", "insurance": "insurance_coverage"}[kind], "updated_at"])
+                institution.save(update_fields=update_fields)
                 version = (institution.decision_history.filter(kind=kind).order_by("-version").values_list("version", flat=True).first() or 0) + 1
                 history_payload = dict(payload)
                 if kind == "eligibility":

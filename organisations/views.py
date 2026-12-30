@@ -568,6 +568,24 @@ class JoinRequestViewSet(viewsets.ModelViewSet):
                     "approved_at": join_request.decided_at,
                 },
             )
+            if hasattr(join_request.organisation, "manufacturing_hub_profile"):
+                from manufacturing_hub.models import HUB_ROLES, HubAppointment, HubContext
+                hub_role = join_request.job_title.strip()
+                if hub_role in HUB_ROLES:
+                    appointment, _ = HubAppointment.objects.update_or_create(
+                        institution=join_request.organisation.manufacturing_hub_profile,
+                        user=join_request.requester,
+                        role=hub_role,
+                        facility=None,
+                        line_reference="",
+                        defaults={
+                            "status": "Approved", "approved_by": request.user,
+                            "approved_at": join_request.decided_at,
+                        },
+                    )
+                    HubContext.objects.update_or_create(
+                        user=join_request.requester, defaults={"appointment": appointment},
+                    )
         record_event(request, f"membership.join_request_{join_request.status}", organisation=join_request.organisation, request_id=str(join_request.id))
         requester = join_request.requester
         approved = join_request.status == "approved"
