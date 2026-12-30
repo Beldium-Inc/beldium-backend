@@ -89,6 +89,11 @@ class ApplicationView(APIView):
         audit_action(request.user, "Application outcome recorded", row.reference, previous, outcome, reason, {"version": row.version})
         if row.owner_id:
             ManufacturingNotification.objects.create(user=row.owner, title="Manufacturing application updated", detail=f"{row.reference}: {outcome}")
+        if outcome == "Additional information required" and row.source_hub_application_id:
+            publish_hub_event("eligibility", row, request.user, {
+                "value": outcome, "record": row.reference, "version": row.version,
+                "reason": reason,
+            }, correlation_reference=row.reference)
         return Response(ManufacturingApplicationSerializer(row).data)
 
 
@@ -284,7 +289,12 @@ class EligibilityView(APIView):
         require_writer(request.user, {APPROVER})
         from accounts import mfa
         mfa.verify(mfa.confirmed_device(request.user), request.data.get("mfa_code"))
+        return self._decide(request, application_id)
+
+    @transaction.atomic
+    def _decide(self, request, application_id):
         application = scoped_application(request.user, application_id)
+        application = ManufacturingApplication.objects.select_for_update().get(pk=application.pk)
         outcome = request.data.get("outcome")
         reason = str(request.data.get("reason", "")).strip()
         if outcome not in {"Conditionally approved", "Restricted", "Deferred", "Declined"}:
@@ -309,6 +319,12 @@ class EligibilityView(APIView):
         previous = application.status
         version = (application.eligibility_records.order_by("-version").values_list("version", flat=True).first() or 0) + 1
         participants = [str(value) for value in ManufacturingEligibilityRecord.objects.filter(application=application).values_list("decided_by_id", flat=True)]
+        assessment_refs = RegisterRecord.objects.filter(application=application).values("reference")
+        from manufacturing.models import ComplianceAuditEvent
+        participants.extend(str(value) for value in ComplianceAuditEvent.objects.filter(
+            action="Manufacturing register outcome recorded", record_reference__in=assessment_refs,
+            actor_id__isnull=False,
+        ).values_list("actor_id", flat=True))
         if str(request.user.id) not in participants:
             participants.append(str(request.user.id))
         record = ManufacturingEligibilityRecord.objects.create(
@@ -335,10 +351,15 @@ class MonitoringView(APIView):
         if not role:
             raise PermissionDenied("Active manufacturing compliance access is required.")
         rows = MonitoringRecord.objects.select_related("application", "created_by", "reviewed_by")
-        if role not in {HEAD, INTAKE, AUDITOR}:
+        if role not in {HEAD, INTAKE, AUDITOR, MONITORING}:
             rows = [row for row in rows if not row.application_id or application_visible(request.user, row.application)]
         if pk:
-            row = get_object_or_404(rows, pk=pk)
+            if isinstance(rows, list):
+                row = next((item for item in rows if str(item.pk) == str(pk)), None)
+                if row is None:
+                    raise NotFound()
+            else:
+                row = get_object_or_404(rows, pk=pk)
             return Response(MonitoringRecordSerializer(row).data)
         return Response(MonitoringRecordSerializer(rows, many=True).data)
 
@@ -356,7 +377,7 @@ class MonitoringView(APIView):
 
     def patch(self, request, pk):
         row = get_object_or_404(MonitoringRecord, pk=pk)
-        if row.application_id and not application_visible(request.user, row.application):
+        if row.application_id and current_role(request.user) != MONITORING and not application_visible(request.user, row.application):
             raise NotFound()
         role = current_role(request.user)
         outcome = str(request.data.get("outcome", "")).strip()
@@ -417,6 +438,12 @@ class AppealView(APIView):
         if row.decision_id:
             participants = set(row.decision.decision_participants)
             participants.add(str(row.decision.decided_by_id))
+            assessment_refs = RegisterRecord.objects.filter(application=row.application).values("reference")
+            from manufacturing.models import ComplianceAuditEvent
+            participants.update(str(value) for value in ComplianceAuditEvent.objects.filter(
+                action="Manufacturing register outcome recorded", record_reference__in=assessment_refs,
+                actor_id__isnull=False,
+            ).values_list("actor_id", flat=True))
             if str(request.user.id) in participants:
                 raise PermissionDenied("Nobody who took part in the decision may decide its appeal.")
         outcome = request.data.get("outcome")

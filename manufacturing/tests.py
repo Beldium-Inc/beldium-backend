@@ -6,9 +6,11 @@ from rest_framework.test import APITestCase
 from accounts import totp
 from accounts.models import AuthenticatorDevice, User
 from manufacturing.models import (
-    ManufacturingApplication, ProfessionalApplication, ProfessionalEligibilityRecord, RegisterRecord,
+    ComplianceAuditEvent, ManufacturingAppeal, ManufacturingApplication,
+    ManufacturingEligibilityRecord, MonitoringRecord, ProfessionalApplication,
+    ProfessionalEligibilityRecord, ProfessionalInvitation, RegisterRecord,
 )
-from manufacturing.permissions import APPROVER, HEAD, current_role
+from manufacturing.permissions import APPROVER, HEAD, MONITORING, current_role
 
 
 class ManufacturingReviewFixTests(APITestCase):
@@ -107,8 +109,6 @@ class ManufacturingReviewFixTests(APITestCase):
         self.enable_mfa(senior)
         response = self.client.post(endpoint, {"email": senior.email, "role": APPROVER, "jurisdiction": "Nigeria"}, format="json")
         self.assertEqual(response.status_code, 201, response.data)
-        # A different person can take the other principal role, but the Head
-        # above cannot be appointed to both roles.
         both_roles = self.client.post(endpoint, {"email": head.email, "role": APPROVER, "jurisdiction": "Nigeria"}, format="json")
         self.assertEqual(both_roles.status_code, 400)
         self.client.force_authenticate(staff_second)
@@ -117,6 +117,114 @@ class ManufacturingReviewFixTests(APITestCase):
         }, format="json")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(current_role(senior), APPROVER)
+
+    def test_monitoring_officer_can_open_and_close_linked_corrective_action(self):
+        officer = User.objects.create_user("monitor-mfg@example.com", "Password-2026!")
+        self.enable_mfa(officer)
+        self.grant_role(officer, MONITORING)
+        row = MonitoringRecord.objects.create(
+            kind="corrective", application=self.application, name="Corrective action",
+            scope="Plant one", finding="Control gap", status="Under review", created_by=self.staff,
+        )
+        self.client.force_authenticate(officer)
+        detail = self.client.get(f"/api/v1/manufacturing/compliance/monitoring/{row.id}/")
+        self.assertEqual(detail.status_code, 200, detail.data)
+        closed = self.client.patch(
+            f"/api/v1/manufacturing/compliance/monitoring/{row.id}/",
+            {"outcome": "Closed", "reason": "Evidence verified."}, format="json",
+        )
+        self.assertEqual(closed.status_code, 200, closed.data)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "Closed")
+        self.assertEqual(row.reviewed_by, officer)
+
+    def test_stage_save_uses_open_application_when_user_has_older_application(self):
+        old = ProfessionalApplication.objects.create(
+            user=self.applicant, role="Corporate Verification Officer",
+            classification="Beldium compliance personnel", institution="Beldium", status="Declined",
+        )
+        current = ProfessionalApplication.objects.create(
+            user=self.applicant, role="Corporate Verification Officer",
+            classification="Beldium compliance personnel", institution="Beldium", status="Draft",
+        )
+        self.client.force_authenticate(self.applicant)
+        response = self.client.patch(
+            "/api/v1/manufacturing/compliance/professionals/me/stages/1/",
+            {"fields": {
+                "legalName": "Amina User", "nationality": "Nigerian", "residence": "Lagos",
+                "contact": "amina@example.com", "identityEvidence": "ID-1",
+            }}, format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        current.refresh_from_db()
+        old.refresh_from_db()
+        self.assertIn("0", current.stages)
+        self.assertEqual(old.stages, {})
+
+    def test_head_who_assessed_register_cannot_decide_its_appeal(self):
+        self.enable_mfa(self.staff)
+        self.grant_role(self.staff, HEAD)
+        decision = ManufacturingEligibilityRecord.objects.create(
+            application=self.application, status="Restricted", rationale="Earlier decision", version=1,
+            decided_by=self.applicant, decision_participants=[str(self.applicant.id)],
+        )
+        register = RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.ASSESSMENT, name="Corporate review",
+        )
+        ComplianceAuditEvent.objects.create(
+            actor=self.staff, action="Manufacturing register outcome recorded",
+            record_reference=register.reference, new_status="Verified",
+        )
+        appeal = ManufacturingAppeal.objects.create(
+            application=self.application, decision=decision, grounds="Review requested.",
+            submitted_by=self.applicant,
+        )
+        self.client.force_authenticate(self.staff)
+        response = self.client.post(
+            f"/api/v1/manufacturing/compliance/appeals/{appeal.id}/",
+            {"outcome": "Deferred", "reason": "Independent reconsideration."}, format="json",
+        )
+        self.assertEqual(response.status_code, 403, response.data)
+
+    def test_expired_invitation_can_be_reissued_for_the_same_email(self):
+        head = User.objects.create_user("invite-head@example.com", "Password-2026!")
+        self.enable_mfa(head)
+        self.grant_role(head, HEAD)
+        expired = ProfessionalInvitation.objects.create(
+            code_hash="a" * 64, email="new-invitee@example.com", name="New Invitee",
+            role=HEAD, institution="Beldium", classification="Beldium compliance personnel",
+            jurisdiction="Nigeria", competency_scope="Compliance review",
+            expires_at=timezone.now() - timedelta(days=1), issuer=head,
+        )
+        self.client.force_authenticate(head)
+        response = self.client.post(
+            "/api/v1/manufacturing/compliance/invitations/",
+            {"email": expired.email, "name": "New Invitee", "role": HEAD,
+             "institution": "Beldium", "classification": "Beldium compliance personnel",
+             "jurisdiction": "Nigeria", "competency_scope": "Compliance review",
+             "expires_at": (timezone.now() + timedelta(days=10)).isoformat()}, format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        expired.refresh_from_db()
+        self.assertEqual(expired.status, "Expired")
+
+    def test_renewal_uses_the_application_linked_to_latest_expired_entitlement(self):
+        old = ProfessionalApplication.objects.create(
+            user=self.applicant, role="Corporate Verification Officer",
+            classification="Beldium compliance personnel", institution="Beldium", status="Approved",
+            stages={"0": {"legalName": "Amina User"}},
+        )
+        ProfessionalEligibilityRecord.objects.create(
+            application=old, user=self.applicant, role=old.role, jurisdiction="Nigeria",
+            status="Expired", valid_until=timezone.localdate() - timedelta(days=1),
+            approver=self.staff, version=4, rationale="Entitlement expired.",
+        )
+        self.client.force_authenticate(self.applicant)
+        response = self.client.post("/api/v1/manufacturing/compliance/professionals/me/renewal/", {}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        renewal = ProfessionalApplication.objects.get(pk=response.data["id"])
+        self.assertEqual(renewal.status, "Additional evidence required")
+        self.assertEqual(renewal.stages, old.stages)
 
     def test_revoked_principal_can_be_replaced_and_requester_can_cancel_mistake(self):
         previous = User.objects.create_user("previous-head@example.com", "Password-2026!")

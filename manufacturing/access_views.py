@@ -166,7 +166,9 @@ class ProfessionalStageView(APIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request, stage):
-        application = get_object_or_404(ProfessionalApplication, user=request.user)
+        application = get_object_or_404(
+            ProfessionalApplication.objects.filter(user=request.user, status__in={"Draft", "Additional evidence required"}).order_by("-updated_at"),
+        )
         if application.status not in {"Draft", "Additional evidence required"}:
             raise ValidationError("Only a draft or returned application can be changed.")
         index = int(stage) - 1
@@ -189,7 +191,9 @@ class ProfessionalSubmitView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        application = get_object_or_404(ProfessionalApplication, user=request.user)
+        application = get_object_or_404(
+            ProfessionalApplication.objects.filter(user=request.user, status__in={"Draft", "Additional evidence required"}).order_by("-updated_at"),
+        )
         if application.status not in {"Draft", "Additional evidence required"}:
             raise ValidationError("This application is not open for submission.")
         confirmed = request.data.get("confirmed") is True or request.data.get("confirmation") is True
@@ -233,6 +237,9 @@ class InvitationView(APIView):
             raise ValidationError({"email": "This person already has a Beldium identity. Ask them to request entitlement instead."})
         if ProfessionalInvitation.objects.filter(email__iexact=email, status="Issued", expires_at__gt=timezone.now()).exists():
             raise ValidationError({"email": "An active invitation already exists for this email."})
+        ProfessionalInvitation.objects.filter(
+            email__iexact=email, status="Issued", expires_at__lte=timezone.now(),
+        ).update(status="Expired", updated_at=timezone.now())
         if institution:
             attrs.update({"role": "Industrial Facility Inspector", "classification": "External assessment institution", "institution": institution.name, "external_institution": institution})
         code = secrets.token_urlsafe(32)
@@ -411,16 +418,16 @@ class ProfessionalRenewalView(APIView):
 
     def post(self, request):
         latest = ProfessionalApplication.objects.filter(user=request.user).order_by("-created_at").first()
-        pear = ProfessionalEligibilityRecord.objects.filter(user=request.user).order_by("-version", "-created_at").first()
+        pear = ProfessionalEligibilityRecord.objects.filter(user=request.user).select_related("application").order_by("-created_at", "-version").first()
         if not latest or not pear or pear.status not in {"Expired", "Suspended"}:
             raise ValidationError("Only an expired or suspended professional may request renewal.")
         if ProfessionalApplication.objects.filter(user=request.user, status__in=["Draft", "Pending assessment", "Awaiting independent approval", "Additional evidence required", "Entitlement required"]).exists():
             raise ValidationError("A manufacturing professional application is already in progress.")
         application = ProfessionalApplication.objects.create(
-            user=request.user, role=latest.role, classification=latest.classification,
-            institution=latest.institution, jurisdiction=latest.jurisdiction,
-            process_scope=latest.process_scope, material_scope=latest.material_scope,
-            stages=latest.stages, current_stage=11, status="Additional evidence required",
+            user=request.user, role=pear.application.role, classification=pear.application.classification,
+            institution=pear.application.institution, jurisdiction=pear.application.jurisdiction,
+            process_scope=pear.application.process_scope, material_scope=pear.application.material_scope,
+            stages=pear.application.stages, current_stage=11, status="Additional evidence required",
         )
         audit_action(request.user, "Professional renewal requested", application.reference, pear.status, application.status)
         return Response({"id": str(application.id), "reference": application.reference, "status": application.status, "resume_stage": 12}, status=status.HTTP_201_CREATED)
@@ -430,7 +437,9 @@ class ResumeEvidenceView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        application = get_object_or_404(ProfessionalApplication, user=request.user)
+        application = get_object_or_404(
+            ProfessionalApplication.objects.filter(user=request.user, status="Additional evidence required").order_by("-updated_at"),
+        )
         if application.status != "Additional evidence required":
             raise ValidationError("The application is not waiting for additional evidence.")
         application.current_stage = 11
