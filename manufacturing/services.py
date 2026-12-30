@@ -64,22 +64,21 @@ def audit_action(actor, action, reference, previous="", new="", reason="", detai
         previous_status=str(previous or ""), new_status=str(new or ""), reason=reason or "",
         details=details or {},
     )
-    ManufacturingIntegrationEvent.objects.create(
-        event_type=action, record_reference=str(reference), record_version=(details or {}).get("version", 1),
-        correlation_reference=(details or {}).get("correlation_reference", ""),
-        payload={"actor": str(actor.pk) if actor else None, "role": role, "previous": previous, "new": new, "reason": reason or "", **(details or {})},
-    )
     return entry
 
 
-def publish_hub_event(event_type, application, actor, payload, *, correlation_reference=""):
+def publish_hub_event(event_type, application, actor, payload, *, correlation_reference="", record_version=None):
     """Persist a signed event for the Manufacturing Hub integration outbox."""
     from manufacturing.models import ManufacturingIntegrationEvent
 
     if not application.organisation_id:
         return None
+    if event_type not in {"eligibility", "facility"}:
+        raise ValueError("Only eligibility and facility decisions can be sent to the Manufacturing Hub.")
     event_id = uuid.uuid4()
-    idempotency_key = f"{event_type}:{application.reference}:{application.version}:{event_id}"
+    record_version = record_version or application.version
+    record_reference = application.reference if event_type == "eligibility" else str(payload.get("facility", application.reference))
+    idempotency_key = f"{event_type}:{record_reference}:{record_version}:{event_id}"
     envelope = {
         "eventId": str(event_id),
         "schemaVersion": 1,
@@ -89,6 +88,7 @@ def publish_hub_event(event_type, application, actor, payload, *, correlation_re
         "time": timezone.now().isoformat(),
         "idempotencyKey": idempotency_key,
         "record": application.reference,
+        "recordVersion": record_version,
         "payload": payload,
     }
     encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode()
@@ -96,8 +96,8 @@ def publish_hub_event(event_type, application, actor, payload, *, correlation_re
     signature = "sha256=" + hmac.new(secret, encoded, hashlib.sha256).hexdigest()
     event = ManufacturingIntegrationEvent.objects.create(
         event_id=event_id, event_type=event_type, source="manufacturing-compliance",
-        record_reference=str(payload.get("record", application.reference)),
-        record_version=application.version, correlation_reference=correlation_reference,
+        record_reference=str(record_reference), record_version=record_version,
+        correlation_reference=correlation_reference,
         payload=envelope, signature=signature,
     )
     transaction.on_commit(lambda event_id=event.event_id: deliver_manufacturing_event(event_id))
@@ -111,6 +111,20 @@ def deliver_manufacturing_event(event_id):
     event = ManufacturingIntegrationEvent.objects.filter(event_id=event_id).first()
     if event is None:
         return False
+    if event.event_type not in {"eligibility", "facility"} or not event.signature:
+        event.delivery_status = "ignored"
+        event.save(update_fields=["delivery_status", "updated_at"])
+        return False
+    if event.delivery_attempts >= 5:
+        return False
+    newer = ManufacturingIntegrationEvent.objects.filter(
+        event_type=event.event_type, record_reference=event.record_reference,
+        signature__gt="", record_version__gt=event.record_version,
+    ).exists()
+    if newer:
+        event.delivery_status = "superseded"
+        event.save(update_fields=["delivery_status", "updated_at"])
+        return False
     event.delivery_attempts += 1
     event.last_delivery_attempt_at = timezone.now()
     event.save(update_fields=["delivery_attempts", "last_delivery_attempt_at", "updated_at"])
@@ -119,6 +133,8 @@ def deliver_manufacturing_event(event_id):
         event.delivery_status = "failed"
         event.save(update_fields=["delivery_status", "updated_at"])
         logger.error("Manufacturing Hub integration URL is not configured for event %s", event.event_id)
+        if event.delivery_attempts >= 5:
+            notify_delivery_exhausted(event)
         return False
     request = Request(
         f"{base_url}/{event.event_type}/",
@@ -134,10 +150,25 @@ def deliver_manufacturing_event(event_id):
         event.delivery_status = "failed"
         event.save(update_fields=["delivery_status", "updated_at"])
         logger.exception("Manufacturing Hub delivery failed for event %s", event.event_id)
+        if event.delivery_attempts >= 5:
+            notify_delivery_exhausted(event)
         return False
     event.delivery_status = "delivered"
     event.save(update_fields=["delivery_status", "updated_at"])
     return True
+
+
+def notify_delivery_exhausted(event):
+    """Notify active staff when a signed Hub event exhausts its retries."""
+    from django.contrib.auth import get_user_model
+    from manufacturing.models import ManufacturingNotification
+
+    users = get_user_model().objects.filter(is_active=True, is_staff=True)
+    detail = f"Signed Manufacturing Hub event {event.event_id} ({event.event_type}, {event.record_reference}) failed after {event.delivery_attempts} attempts. Check the integration logs and retry it after correcting the cause."
+    notifications = [ManufacturingNotification(user=user, title="Manufacturing Hub delivery failed", detail=detail) for user in users]
+    if notifications:
+        ManufacturingNotification.objects.bulk_create(notifications)
+    logger.critical("Manufacturing Hub event %s exhausted its delivery retries", event.event_id)
 
 
 def require_active_role(user, allowed):

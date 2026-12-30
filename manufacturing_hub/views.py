@@ -857,6 +857,22 @@ class HubIntegrationView(APIView):
                 allowed = {"eligibility": {"Approved", "Conditionally approved", "Restricted", "Deferred", "Declined", "Verified"}, "buyer": {"Verified", "Restricted"}, "finance": {"Approved", "Restricted"}, "insurance": {"Covered", "Restricted"}}[kind]
                 if value not in allowed:
                     raise ValidationError({"payload.value": "The decision value is not supported."})
+                source_application = ""
+                source_version = None
+                if kind == "eligibility":
+                    source_application = str(envelope.get("record", "")).strip()
+                    try:
+                        source_version = int(envelope.get("recordVersion"))
+                    except (TypeError, ValueError):
+                        raise ValidationError({"recordVersion": "Eligibility events require a positive source version."})
+                    if not source_application or source_version < 1:
+                        raise ValidationError({"recordVersion": "Eligibility events require an application reference and positive source version."})
+                    prior_versions = []
+                    for decision in institution.decision_history.filter(kind=kind).only("payload"):
+                        if decision.payload.get("_source_application") == source_application:
+                            prior_versions.append(int(decision.payload.get("_source_version", 0)))
+                    if prior_versions and source_version <= max(prior_versions):
+                        return Response({"accepted": True, "superseded": True})
                 if kind == "eligibility":
                     value = "Verified" if value in {"Approved", "Verified"} else "Conditional" if value == "Conditionally approved" else "Restricted"
                     institution.eligibility = value
@@ -865,7 +881,11 @@ class HubIntegrationView(APIView):
                 else: institution.insurance_coverage = value
                 institution.save(update_fields=["eligibility" if kind == "eligibility" else {"buyer": "buyer_eligibility", "finance": "purchasing_capacity", "insurance": "insurance_coverage"}[kind], "updated_at"])
                 version = (institution.decision_history.filter(kind=kind).order_by("-version").values_list("version", flat=True).first() or 0) + 1
-                HubDecision.objects.create(institution=institution, kind=kind, value=value, source=source, source_record=str(payload.get("record", "")), version=version, event_id=event_id, actor=str(envelope.get("actor", source)), event_time=parse_datetime(str(envelope.get("time", ""))) or timezone.now(), payload=payload)
+                history_payload = dict(payload)
+                if kind == "eligibility":
+                    history_payload["_source_application"] = source_application
+                    history_payload["_source_version"] = source_version
+                HubDecision.objects.create(institution=institution, kind=kind, value=value, source=source, source_record=str(payload.get("record", "")), version=version, event_id=event_id, actor=str(envelope.get("actor", source)), event_time=parse_datetime(str(envelope.get("time", ""))) or timezone.now(), payload=history_payload)
             elif kind == "facility":
                 facility = get_object_or_404(HubFacility, institution=institution, reference=payload.get("facility"))
                 value = str(payload.get("status", ""))

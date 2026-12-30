@@ -166,7 +166,7 @@ class RegisterOutcomeView(APIView):
                     "facility": hub_facility, "status": "Operational" if outcome == "Verified" else "Restricted",
                     "verified_capacity": str(capacity.effective_input if capacity else 0),
                     "record": row.reference,
-                }, correlation_reference=row.reference)
+                }, correlation_reference=row.reference, record_version=row.version)
         return Response(RegisterRecordSerializer(row).data)
 
 
