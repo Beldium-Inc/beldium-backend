@@ -10,12 +10,13 @@ from django.conf import settings
 
 from accounts.models import User
 from manufacturing.models import ManufacturingApplication, ManufacturingIntegrationEvent, ManufacturingNotification
-from manufacturing.services import audit_action, integration_signature, publish_hub_event
+from manufacturing.services import audit_action, publish_hub_event
 from manufacturing.tasks import retry_integration_events
 from manufacturing_hub.models import (
     HubAppointment, HubContext, HubDecision, HubJourney, ManufacturingInstitution,
     InstitutionApplication,
 )
+from manufacturing_hub.services import integration_signature
 from organisations.models import (
     JoinRequest, MembershipRole, Organisation, OrganisationMembership, OrganisationType,
 )
