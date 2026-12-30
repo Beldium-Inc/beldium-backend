@@ -1389,8 +1389,8 @@ class FinanceTransactionActionView(APIView):
         if action == "disbursement_request":
             facility = get_object_or_404(FinanceFacility, application=app, status=FinanceFacility.Status.ACTIVE)
             cover = FinanceInsuranceCover.objects.filter(application=app, status="Verified", expiry__gte=date.today()).exists()
-            if not cover or tx.exception:
-                raise ValidationError({"facility": "Valid insurance and no open exception are required."})
+            if not cover or tx.exception or app.security_status == "Shortfall":
+                raise ValidationError({"facility": "Valid insurance, sufficient collateral and no open exception are required."})
             sector = str(request.data.get("sector", ""))
             amount = Decimal(str(request.data.get("amount", "0")))
             cost = tx.costs.filter(sector=sector, approved=True).aggregate(total=models.Sum(models.F("quantity") * models.F("unit_cost") * models.F("exchange_rate")))["total"] or Decimal("0")
@@ -1404,16 +1404,24 @@ class FinanceTransactionActionView(APIView):
             return Response({"id": str(item.id), "status": item.status}, status=201)
         if action == "disbursement_check":
             item = get_object_or_404(FinanceDisbursement.objects.select_for_update().select_related("facility", "maker"), pk=request.data.get("disbursementId"), facility__application=app)
-            if item.status != FinanceDisbursement.Status.PENDING:
-                raise ValidationError({"disbursement": "Only a pending disbursement can be checked."})
+            decision = request.data.get("decision")
+            reviewable_statuses = {FinanceDisbursement.Status.PENDING, FinanceDisbursement.Status.RETURNED, FinanceDisbursement.Status.APPROVED}
+            if item.status not in reviewable_statuses:
+                raise ValidationError({"disbursement": "Only pending, returned or approved disbursements can be checked."})
+            if item.status == FinanceDisbursement.Status.APPROVED and decision not in {"pay", "return", "reject"}:
+                raise ValidationError({"decision": "An approved disbursement may be paid, returned or rejected."})
+            if item.status == FinanceDisbursement.Status.APPROVED and decision == "pay" and not item.approved_amount:
+                raise ValidationError({"disbursement": "The approved payout amount is missing."})
+            if decision == "pay" and app.security_status == "Shortfall":
+                raise ValidationError({"facility": "A collateral shortfall must be resolved before payout."})
             if item.maker_id == request.user.id:
                 raise PermissionDenied("The maker cannot approve their own disbursement.")
-            if not member.authority_expires_at or member.authority_expires_at <= timezone.now() or member.authority_limit < item.amount:
+            authority_amount = item.approved_amount if item.status == FinanceDisbursement.Status.APPROVED else item.amount
+            if not member.authority_expires_at or member.authority_expires_at <= timezone.now() or member.authority_limit < authority_amount:
                 raise PermissionDenied("You do not have enough current authority for this disbursement.")
             step_up_error = finance_step_up_error_response(request.user, request.data.get("mfaCode"))
             if step_up_error:
                 return step_up_error
-            decision = request.data.get("decision")
             if decision not in {"pay", "reject", "return", "approve_smaller"}:
                 raise ValidationError({"decision": "Choose pay, reject, return or approve_smaller."})
             item.checker = request.user
@@ -1422,6 +1430,9 @@ class FinanceTransactionActionView(APIView):
                 item.approved_amount = Decimal(str(request.data.get("approvedAmount", "0")))
                 if item.approved_amount <= 0 or item.approved_amount > item.amount:
                     raise ValidationError({"approvedAmount": "Choose a positive amount no greater than the request."})
+            elif decision == "pay" and item.status == FinanceDisbursement.Status.APPROVED:
+                # Preserve the checker's smaller approval; payment settles that amount.
+                pass
             else:
                 item.approved_amount = item.amount if decision == "pay" else None
             item.notes = request.data.get("notes", "")

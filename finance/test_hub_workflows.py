@@ -341,3 +341,84 @@ class FinanceHubWorkflowTests(APITestCase):
         self.assertEqual(item.status, FinanceDisbursement.Status.PAID)
         device.refresh_from_db()
         self.assertEqual(device.failed_attempts, 0)
+
+    def test_smaller_approved_and_returned_disbursements_can_be_rechecked(self):
+        institution = self.make_institution("Returned and partial payout bank")
+        transaction, application, maker, _analyst = self.make_transaction_application(institution, "partial-return")
+        offer = FinanceOffer.objects.create(
+            application=application, version=1, amount=Decimal("50000"), tenor_days=180,
+            annual_pricing_percent=Decimal("8"), fee_percent=Decimal("1"), valid_until=date.today() + timedelta(days=30),
+            created_by=maker,
+        )
+        facility = FinanceFacility.objects.create(
+            application=application, offer=offer, amount=Decimal("50000"), maturity_date=date.today() + timedelta(days=180),
+        )
+        first_checker, first_member = self.make_member(institution, FinanceInstitutionRole.DISBURSEMENT, "partial-checker@example.com")
+        first_member.authority_limit = Decimal("3000")
+        first_member.authority_expires_at = timezone.now() + timedelta(days=30)
+        first_member.save(update_fields=["authority_limit", "authority_expires_at", "updated_at"])
+        partial = FinanceDisbursement.objects.create(
+            facility=facility, sector="Processing", amount=Decimal("5000"), approved_amount=Decimal("3000"),
+            beneficiary="Plant", evidence_reference="E-PARTIAL", maker=maker, checker=first_checker,
+            status=FinanceDisbursement.Status.APPROVED,
+        )
+        first_secret = totp.generate_secret()
+        AuthenticatorDevice.objects.create(user=first_checker, secret=first_secret, confirmed_at=timezone.now())
+        self.client.force_authenticate(first_checker)
+        paid = self.client.post(
+            f"/api/v1/finance/transactions/{transaction.id}/actions/disbursement_check/",
+            {"institutionId": str(institution.organisation_id), "disbursementId": str(partial.id), "decision": "pay", "mfaCode": totp.code_at_step(first_secret, totp.current_step())},
+            format="json",
+        )
+        self.assertEqual(paid.status_code, 200, paid.data)
+        partial.refresh_from_db()
+        self.assertEqual(partial.status, FinanceDisbursement.Status.PAID)
+        self.assertEqual(partial.approved_amount, Decimal("3000"))
+
+        second_checker, second_member = self.make_member(institution, FinanceInstitutionRole.DISBURSEMENT, "returned-checker@example.com")
+        second_member.authority_limit = Decimal("5000")
+        second_member.authority_expires_at = timezone.now() + timedelta(days=30)
+        second_member.save(update_fields=["authority_limit", "authority_expires_at", "updated_at"])
+        returned = FinanceDisbursement.objects.create(
+            facility=facility, sector="Processing", amount=Decimal("5000"), beneficiary="Plant",
+            evidence_reference="E-RETURNED", maker=maker, status=FinanceDisbursement.Status.RETURNED,
+        )
+        second_secret = totp.generate_secret()
+        AuthenticatorDevice.objects.create(user=second_checker, secret=second_secret, confirmed_at=timezone.now())
+        self.client.force_authenticate(second_checker)
+        rechecked = self.client.post(
+            f"/api/v1/finance/transactions/{transaction.id}/actions/disbursement_check/",
+            {"institutionId": str(institution.organisation_id), "disbursementId": str(returned.id), "decision": "pay", "mfaCode": totp.code_at_step(second_secret, totp.current_step())},
+            format="json",
+        )
+        self.assertEqual(rechecked.status_code, 200, rechecked.data)
+        returned.refresh_from_db()
+        self.assertEqual(returned.status, FinanceDisbursement.Status.PAID)
+
+    def test_collateral_shortfall_blocks_new_disbursement_requests(self):
+        institution = self.make_institution("Collateral shortfall bank")
+        transaction, application, maker, _analyst = self.make_transaction_application(institution, "shortfall")
+        offer = FinanceOffer.objects.create(
+            application=application, version=1, amount=Decimal("50000"), tenor_days=180,
+            annual_pricing_percent=Decimal("8"), fee_percent=Decimal("1"), valid_until=date.today() + timedelta(days=30),
+            created_by=maker,
+        )
+        facility = FinanceFacility.objects.create(
+            application=application, offer=offer, amount=Decimal("50000"), maturity_date=date.today() + timedelta(days=180),
+            reserved_amount=Decimal("50000"), status=FinanceFacility.Status.ACTIVE,
+        )
+        FinanceInsuranceCover.objects.create(
+            transaction=transaction, application=application, insurer="Verified Insurer", policy="POL-SHORTFALL",
+            coverage=Decimal("50000"), expiry=date.today() + timedelta(days=90), beneficiary="Bank", status="Verified",
+        )
+        application.security_status = "Shortfall"
+        application.save(update_fields=["security_status", "updated_at"])
+        requester, _member = self.make_member(institution, FinanceInstitutionRole.DISBURSEMENT, "shortfall-requester@example.com")
+        self.client.force_authenticate(requester)
+        response = self.client.post(
+            f"/api/v1/finance/transactions/{transaction.id}/actions/disbursement_request/",
+            {"institutionId": str(institution.organisation_id), "sector": "Processing", "amount": "1000"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(facility.disbursements.count(), 0)
