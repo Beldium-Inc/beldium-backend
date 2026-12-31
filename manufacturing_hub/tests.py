@@ -8,8 +8,13 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from django.conf import settings
 
-from accounts.models import User
-from manufacturing.models import ManufacturingApplication, ManufacturingIntegrationEvent, ManufacturingNotification
+from accounts import totp
+from accounts.models import AuthenticatorDevice, User
+from manufacturing.models import (
+    ManufacturingApplication, ManufacturingIntegrationEvent, ManufacturingNotification,
+    ProfessionalEligibilityRecord as ComplianceEligibilityRecord,
+    ProfessionalApplication as ComplianceProfessionalApplication,
+)
 from manufacturing.services import audit_action, publish_hub_event
 from manufacturing.tasks import retry_integration_events
 from manufacturing_hub.models import (
@@ -252,6 +257,61 @@ class ManufacturingHubComplianceEventTests(TestCase):
         self.assertEqual(event.delivery_status, "failed")
         self.assertTrue(ManufacturingNotification.objects.filter(user=self.actor, title="Manufacturing Hub delivery failed").exists())
 
+    def test_head_can_retry_exhausted_event_and_newer_event_is_not_blocked(self):
+        AuthenticatorDevice.objects.create(
+            user=self.actor, secret=totp.generate_secret(), confirmed_at=timezone.now(),
+        )
+        compliance_application = ComplianceProfessionalApplication.objects.create(
+            user=self.actor, role="Head of Manufacturing Compliance",
+            classification="Beldium compliance personnel", institution="Beldium",
+            jurisdiction="Nigeria", status="Approved",
+        )
+        ComplianceEligibilityRecord.objects.create(
+            application=compliance_application, user=self.actor,
+            role="Head of Manufacturing Compliance", jurisdiction="Nigeria",
+            status="Approved", valid_until=timezone.localdate() + timedelta(days=30),
+            approver=self.actor, version=1, rationale="Test authority.",
+        )
+        with patch("manufacturing.services.urlopen", side_effect=OSError("Hub unavailable")):
+            with self.captureOnCommitCallbacks(execute=True):
+                older = publish_hub_event(
+                    "eligibility", self.application, self.actor,
+                    {"value": "Conditionally approved", "record": "MER-RETRY-OLD"},
+                )
+        older.refresh_from_db()
+        older.delivery_attempts = 5
+        older.delivery_status = "failed"
+        older.save(update_fields=["delivery_attempts", "delivery_status", "updated_at"])
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        self.application.version = 3
+        self.application.save(update_fields=["version", "updated_at"])
+        with patch("manufacturing.services.urlopen", return_value=Response()):
+            with self.captureOnCommitCallbacks(execute=True):
+                newer = publish_hub_event(
+                    "eligibility", self.application, self.actor,
+                    {"value": "Additional information required", "record": "MER-RETRY-NEW"},
+                )
+            client = APIClient()
+            client.force_authenticate(self.actor)
+            response = client.post(
+                f"/api/v1/manufacturing/compliance/events/{older.event_id}/retry/", {}, format="json",
+            )
+        newer.refresh_from_db()
+        older.refresh_from_db()
+        self.assertEqual(newer.delivery_status, "delivered")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(older.delivery_status, "delivered")
+        self.assertEqual(older.delivery_attempts, 1)
+
 
 class ManufacturingHubSectionFourTests(TestCase):
     def setUp(self):
@@ -463,3 +523,28 @@ class ManufacturingHubSectionFourTests(TestCase):
         )
         self.assertEqual(response.status_code, 400, response.data)
         self.assertIn("name", response.data["error"]["details"])
+
+    def test_approving_professional_application_preserves_owner_membership(self):
+        admin = User.objects.create_user("hub-owner-approver@example.com", "Password-2026!")
+        applicant = User.objects.create_user("existing-owner@example.com", "Password-2026!")
+        OrganisationMembership.objects.create(
+            organisation=self.organisation, user=applicant, role=MembershipRole.OWNER,
+            is_active=True,
+        )
+        application = ProfessionalApplication.objects.create(
+            institution=self.institution, user=applicant, role="Production Manager",
+            status="Pending administrator approval", answers={"8": {"activities": "Production planning"}},
+        )
+        admin_appointment = HubAppointment.objects.create(
+            institution=self.institution, user=admin, role="Institutional Administrator", status="Approved",
+        )
+        HubContext.objects.create(user=admin, appointment=admin_appointment)
+        client = APIClient()
+        client.force_authenticate(admin)
+        response = client.post(
+            f"/api/v1/manufacturing/hub/professionals/{application.id}/decision/",
+            {"outcome": "Approved", "reason": "Role application reviewed."}, format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        membership = OrganisationMembership.objects.get(organisation=self.organisation, user=applicant)
+        self.assertEqual(membership.role, MembershipRole.OWNER)

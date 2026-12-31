@@ -121,6 +121,7 @@ def deliver_manufacturing_event(event_id):
         event_type=event.event_type, record_reference=event.record_reference,
         signature__gt="", record_version__lt=event.record_version,
         delivery_status__in=["pending", "failed"],
+        delivery_attempts__lt=5,
     ).exists()
     if older_undelivered:
         # Preserve application decision order. A later information request must

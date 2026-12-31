@@ -481,6 +481,31 @@ class IntegrationEventView(APIView):
         return Response([{"id": str(row.event_id), "type": row.event_type, "source": row.source, "record": row.record_reference, "version": row.record_version, "schema_version": row.schema_version, "time": row.created_at, "correlation_reference": row.correlation_reference, "payload": row.payload, "signature": row.signature, "status": row.delivery_status} for row in ManufacturingIntegrationEvent.objects.order_by("created_at")])
 
 
+class IntegrationEventRetryView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, event_id):
+        require_role(request.user, {HEAD})
+        from manufacturing.models import ManufacturingIntegrationEvent
+        from manufacturing.services import deliver_manufacturing_event
+
+        with transaction.atomic():
+            event = get_object_or_404(
+                ManufacturingIntegrationEvent.objects.select_for_update(), event_id=event_id,
+            )
+            if event.event_type not in {"eligibility", "facility"} or not event.signature:
+                raise ValidationError("Only signed eligibility and facility events can be retried.")
+            if event.delivery_status != "failed":
+                raise ValidationError("Only failed integration events can be retried.")
+            event.delivery_status = "pending"
+            event.delivery_attempts = 0
+            event.last_delivery_attempt_at = None
+            event.save(update_fields=["delivery_status", "delivery_attempts", "last_delivery_attempt_at", "updated_at"])
+            transaction.on_commit(lambda event_id=event.event_id: deliver_manufacturing_event(event_id))
+        event.refresh_from_db()
+        return Response({"id": str(event.event_id), "status": event.delivery_status, "attempts": event.delivery_attempts})
+
+
 class ConfigView(APIView):
     permission_classes = [IsAuthenticated]
 

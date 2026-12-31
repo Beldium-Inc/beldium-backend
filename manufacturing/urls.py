@@ -9,7 +9,7 @@ from manufacturing.access_views import (
 )
 from manufacturing.views import (
     AppealView, ApplicationView, AuditView, CapacityView, ConfigView,
-    EligibilityView, EvidenceRequestView, IntegrationEventView,
+    EligibilityView, EvidenceRequestView, IntegrationEventRetryView, IntegrationEventView,
     MonitoringView, NotificationView, ReadinessView, RegisterOutcomeView,
     RegisterView, RegulatorReadView,
 )
@@ -76,6 +76,7 @@ urlpatterns = [
     path("assignments/", AssignmentView.as_view(), name="manufacturing-assignments"),
     path("audit/", AuditView.as_view(), name="manufacturing-audit"),
     path("events/", IntegrationEventView.as_view(), name="manufacturing-events"),
+    path("events/<uuid:event_id>/retry/", IntegrationEventRetryView.as_view(), name="manufacturing-event-retry"),
     path("configuration/", ConfigView.as_view(), name="manufacturing-configuration"),
     path("notifications/", NotificationView.as_view(), name="manufacturing-notifications"),
     path("regulator/", RegulatorReadView.as_view(), name="manufacturing-regulator-read"),

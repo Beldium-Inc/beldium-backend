@@ -558,7 +558,7 @@ class HubProfessionalApplicationView(APIView):
                 "status": "Approved", "approved_by": request.user, "approved_at": timezone.now()},
             )
             from organisations.models import MembershipRole, OrganisationMembership
-            OrganisationMembership.objects.update_or_create(
+            OrganisationMembership.objects.get_or_create(
                 organisation=appointment.institution.organisation, user=row.user,
                 defaults={"role": MembershipRole.MEMBER, "title": row.role,
                           "is_active": True, "suspended_at": None,
