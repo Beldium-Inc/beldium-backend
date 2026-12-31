@@ -336,6 +336,17 @@ class InstitutionApplicationView(APIView):
                     status="Submitted", owner=request.user, source_hub_application=row.id,
                     requested_scope={"facilities": [f.reference for f in institution.facilities.all()]},
                 )
+            else:
+                # The desk returned this application, so put it back in front of the desk.
+                if desk_app.status == "Additional information required":
+                    from manufacturing.services import audit_action
+                    desk_app.status = "Intake review"
+                    desk_app.version += 1
+                    desk_app.save(update_fields=["status", "version", "updated_at"])
+                    audit_action(
+                        request.user, "Manufacturing application submitted again", desk_app.reference,
+                        "Additional information required", desk_app.status, details={"version": desk_app.version},
+                    )
             record_action(appointment, request.user, "Institutional application submitted", row.reference, "Draft", row.status, {"version": row.version, "compliance_application": desk_app.reference})
         return Response({"application": application_data(row), "compliance_application_reference": desk_app.reference})
 

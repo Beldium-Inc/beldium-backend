@@ -11,7 +11,7 @@ from django.conf import settings
 from accounts import totp
 from accounts.models import AuthenticatorDevice, User
 from manufacturing.models import (
-    ManufacturingApplication, ManufacturingIntegrationEvent, ManufacturingNotification,
+    ComplianceAuditEvent, ManufacturingApplication, ManufacturingIntegrationEvent, ManufacturingNotification,
     ProfessionalEligibilityRecord as ComplianceEligibilityRecord,
     ProfessionalApplication as ComplianceProfessionalApplication,
 )
@@ -21,7 +21,7 @@ from manufacturing_hub.models import (
     HubAppointment, HubAuditEvent, HubContext, HubDecision, HubFacility, HubJourney,
     ManufacturingInstitution, InstitutionApplication, ProfessionalApplication,
 )
-from manufacturing_hub.services import integration_signature
+from manufacturing_hub.services import INSTITUTION_DOCUMENTS, integration_signature
 from manufacturing_hub.views import current_institution_application
 from organisations.models import (
     JoinRequest, MembershipRole, Organisation, OrganisationMembership, OrganisationType,
@@ -831,3 +831,65 @@ class ManufacturingHubMembershipTests(TestCase):
         row.refresh_from_db()
         self.assertEqual(row.status, "Pending administrator approval")
         self.assertFalse(HubAppointment.objects.filter(user=applicant).exists())
+
+
+class ManufacturingHubApplicationTests(TestCase):
+    """How an institution's application and the desk's copy of it stay in step."""
+
+    def setUp(self):
+        self.organisation = Organisation.objects.create(
+            name="Application Test Manufacturer", organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
+        )
+        self.institution = ManufacturingInstitution.objects.create(organisation=self.organisation)
+        self.admin = self.make_admin("application-admin@example.com")
+        appointment = HubAppointment.objects.create(
+            institution=self.institution, user=self.admin, role="Institutional Administrator", status="Approved",
+        )
+        HubContext.objects.create(user=self.admin, appointment=appointment)
+        self.client = self.client_for(self.admin)
+        self.url = "/api/v1/manufacturing/hub/applications/institution/"
+
+    def make_admin(self, email):
+        user = User.objects.create_user(email, "Password-2026!", portal="manufacturing")
+        OrganisationMembership.objects.create(
+            organisation=self.organisation, user=user, role=MembershipRole.ADMIN, is_active=True,
+        )
+        return user
+
+    def client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client
+
+    def make_application(self, hub_status, desk_status):
+        row = InstitutionApplication.objects.create(
+            institution=self.institution, applicant=self.admin, path="new", status=hub_status,
+            stage=17, answers={str(i): {"completed": True} for i in range(17)},
+            documents=[{"category": category} for category in INSTITUTION_DOCUMENTS],
+        )
+        desk = ManufacturingApplication.objects.create(
+            organisation=self.organisation, institution_name=self.organisation.name, location="Lagos",
+            classification="Manufacturer", status=desk_status, source_hub_application=row.id,
+        )
+        return row, desk
+
+    def test_submitting_again_puts_the_application_back_with_the_desk(self):
+        row, desk = self.make_application("Additional information required", "Additional information required")
+        response = self.client.post(f"{self.url}submit/", {"declared": True}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["compliance_application_reference"], desk.reference)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "Pending independent assessment")
+        version = desk.version
+        desk.refresh_from_db()
+        self.assertEqual(desk.status, "Intake review")
+        self.assertEqual(desk.version, version + 1)
+        audit = ComplianceAuditEvent.objects.get(action="Manufacturing application submitted again")
+        self.assertEqual(audit.record_reference, desk.reference)
+
+    def test_submitting_again_leaves_a_status_the_desk_has_since_moved_on(self):
+        _, desk = self.make_application("Draft", "Assessment in progress")
+        response = self.client.post(f"{self.url}submit/", {"declared": True}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        desk.refresh_from_db()
+        self.assertEqual(desk.status, "Assessment in progress")
