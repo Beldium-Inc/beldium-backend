@@ -89,7 +89,7 @@ class ApplicationView(APIView):
         audit_action(request.user, "Application outcome recorded", row.reference, previous, outcome, reason, {"version": row.version})
         if row.owner_id:
             ManufacturingNotification.objects.create(user=row.owner, title="Manufacturing application updated", detail=f"{row.reference}: {outcome}")
-        if outcome == "Additional information required" and row.source_hub_application_id:
+        if outcome == "Additional information required" and row.source_hub_application:
             publish_hub_event("eligibility", row, request.user, {
                 "value": outcome, "record": row.reference, "version": row.version,
                 "reason": reason,

@@ -10,7 +10,7 @@ from manufacturing.models import (
     ManufacturingEligibilityRecord, MonitoringRecord, ProfessionalApplication,
     ProfessionalEligibilityRecord, ProfessionalInvitation, RegisterRecord,
 )
-from manufacturing.permissions import APPROVER, HEAD, MONITORING, current_role
+from manufacturing.permissions import APPROVER, HEAD, INTAKE, MONITORING, current_role
 
 
 class ManufacturingReviewFixTests(APITestCase):
@@ -55,6 +55,19 @@ class ManufacturingReviewFixTests(APITestCase):
         )
         self.assertEqual(assessments.status_code, 200, assessments.data)
         self.assertEqual([row["id"] for row in assessments.data], [str(assessment.id)])
+
+    def test_head_and_intake_cannot_record_senior_eligibility_outcomes_on_application(self):
+        for role in (HEAD, INTAKE):
+            user = User.objects.create_user(f"{role.lower().replace(' ', '-')}-mfg@example.com", "Password-2026!")
+            self.enable_mfa(user)
+            self.grant_role(user, role)
+            self.client.force_authenticate(user)
+            for outcome in ("Conditionally approved", "Restricted", "Deferred", "Declined"):
+                response = self.client.post(
+                    f"/api/v1/manufacturing/compliance/applications/{self.application.id}/outcome/",
+                    {"outcome": outcome, "reason": "Eligibility decision required."}, format="json",
+                )
+                self.assertEqual(response.status_code, 400, (role, outcome, response.data))
 
     def test_senior_approver_can_read_but_cannot_change_register_records(self):
         senior = User.objects.create_user("senior-read-only@example.com", "Password-2026!")
