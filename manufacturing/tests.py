@@ -140,7 +140,7 @@ class ManufacturingReviewFixTests(APITestCase):
                     {"outcome": "Declined", "reason": "Required evidence is incomplete.",
                      "authority_confirmed": True, "mfa_code": totp.code_at_step(device.secret, totp.current_step())}, format="json",
                 )
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.status_code, 201, response.data)
         hub_application.refresh_from_db()
         self.assertEqual(hub_application.status, "Declined")
         replacement = InstitutionApplication.objects.create(
