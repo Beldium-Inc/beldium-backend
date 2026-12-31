@@ -7,7 +7,7 @@ from accounts import totp
 from accounts.models import AuthenticatorDevice, User
 from manufacturing.models import (
     ComplianceAuditEvent, ManufacturingAppeal, ManufacturingApplication,
-    ManufacturingEligibilityRecord, MonitoringRecord, ProfessionalApplication,
+    ManufacturingEligibilityRecord, MonitoringRecord, ProfessionalAccessRequest, ProfessionalApplication,
     ProfessionalEligibilityRecord, ProfessionalInvitation, RegisterRecord,
 )
 from manufacturing.permissions import APPROVER, HEAD, INTAKE, MONITORING, current_role
@@ -280,3 +280,53 @@ class ManufacturingReviewFixTests(APITestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["status"], "Under review")
 
+    def access_request(self, email):
+        return ProfessionalAccessRequest.objects.create(
+            name="Returning Person", email=email, institution="Beldium",
+            classification="Beldium compliance personnel", role=INTAKE, discipline="Intake",
+            manufacturing_years=3, assessment_years=2, jurisdiction="Nigeria",
+            evidence_reference="EV-1", reason="Wants to join the desk.",
+        )
+
+    def test_access_request_can_be_approved_after_an_earlier_invitation_expired(self):
+        head = User.objects.create_user("access-head@example.com", "Password-2026!")
+        self.enable_mfa(head)
+        self.grant_role(head, HEAD)
+        expired = ProfessionalInvitation.objects.create(
+            code_hash="b" * 64, email="returning@example.com", name="Returning Person",
+            role=INTAKE, institution="Beldium", classification="Beldium compliance personnel",
+            jurisdiction="Nigeria", competency_scope="Intake",
+            expires_at=timezone.now() - timedelta(days=1), issuer=head,
+        )
+        row = self.access_request("Returning@example.com")
+        url = f"/api/v1/manufacturing/compliance/professional-access-requests/{row.id}/review/"
+        payload = {"outcome": "Approved for onboarding", "reason": "Experience confirmed."}
+
+        self.client.force_authenticate(self.applicant)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 403)
+
+        self.client.force_authenticate(head)
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["invitation_code"])
+        expired.refresh_from_db()
+        self.assertEqual(expired.status, "Expired")
+
+    def test_access_request_approval_is_refused_clearly_while_an_invitation_is_active(self):
+        head = User.objects.create_user("access-head-two@example.com", "Password-2026!")
+        self.enable_mfa(head)
+        self.grant_role(head, HEAD)
+        ProfessionalInvitation.objects.create(
+            code_hash="c" * 64, email="invited@example.com", name="Invited Person",
+            role=INTAKE, institution="Beldium", classification="Beldium compliance personnel",
+            jurisdiction="Nigeria", competency_scope="Intake", issuer=head,
+        )
+        row = self.access_request("invited@example.com")
+        self.client.force_authenticate(head)
+        response = self.client.post(
+            f"/api/v1/manufacturing/compliance/professional-access-requests/{row.id}/review/",
+            {"outcome": "Approved for onboarding", "reason": "Experience confirmed."}, format="json",
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "Pending preliminary review")

@@ -50,6 +50,14 @@ def _invite_json(row, code=""):
     return data
 
 
+def expire_old_invitations(email):
+    """Close invitations for this email whose date has passed, so a new one can be issued."""
+    now = timezone.now()
+    ProfessionalInvitation.objects.filter(
+        email__iexact=email, status="Issued", expires_at__lte=now,
+    ).update(status="Expired", updated_at=now)
+
+
 class ProfessionalApplicationMeView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -237,9 +245,7 @@ class InvitationView(APIView):
             raise ValidationError({"email": "This person already has a Beldium identity. Ask them to request entitlement instead."})
         if ProfessionalInvitation.objects.filter(email__iexact=email, status="Issued", expires_at__gt=timezone.now()).exists():
             raise ValidationError({"email": "An active invitation already exists for this email."})
-        ProfessionalInvitation.objects.filter(
-            email__iexact=email, status="Issued", expires_at__lte=timezone.now(),
-        ).update(status="Expired", updated_at=timezone.now())
+        expire_old_invitations(email)
         if institution:
             attrs.update({"role": "Industrial Facility Inspector", "classification": "External assessment institution", "institution": institution.name, "external_institution": institution})
         code = secrets.token_urlsafe(32)
@@ -305,6 +311,9 @@ class AccessRequestView(APIView):
             if outcome == "Approved for onboarding":
                 if User.objects.filter(email__iexact=row.email).exists():
                     raise ValidationError("The requester's email now has an identity. Ask for an entitlement request.")
+                if ProfessionalInvitation.objects.filter(email__iexact=row.email, status="Issued", expires_at__gt=timezone.now()).exists():
+                    raise ValidationError("An active invitation already exists for this email. Revoke it before approving this request.")
+                expire_old_invitations(row.email)
                 code = secrets.token_urlsafe(32)
                 row.invitation = ProfessionalInvitation.objects.create(
                     code_hash=__import__("hashlib").sha256(code.encode()).hexdigest(), email=row.email,
