@@ -310,7 +310,7 @@ class ManufacturingHubComplianceEventTests(TestCase):
         self.assertEqual(newer.delivery_status, "delivered")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(older.delivery_status, "delivered")
-        self.assertEqual(older.delivery_attempts, 1)
+        self.assertEqual(older.delivery_attempts, 6)
 
 
 class ManufacturingHubSectionFourTests(TestCase):

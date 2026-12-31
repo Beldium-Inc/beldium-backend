@@ -498,10 +498,8 @@ class IntegrationEventRetryView(APIView):
             if event.delivery_status != "failed":
                 raise ValidationError("Only failed integration events can be retried.")
             event.delivery_status = "pending"
-            event.delivery_attempts = 0
-            event.last_delivery_attempt_at = None
-            event.save(update_fields=["delivery_status", "delivery_attempts", "last_delivery_attempt_at", "updated_at"])
-            transaction.on_commit(lambda event_id=event.event_id: deliver_manufacturing_event(event_id))
+            event.save(update_fields=["delivery_status", "updated_at"])
+        deliver_manufacturing_event(event.event_id, allow_exhausted=True)
         event.refresh_from_db()
         return Response({"id": str(event.event_id), "status": event.delivery_status, "attempts": event.delivery_attempts})
 

@@ -89,8 +89,9 @@ class ManufacturingReviewFixTests(APITestCase):
         self.assertEqual(hub_application.status, "Additional information required")
 
     def test_declined_compliance_decision_updates_hub_and_allows_a_new_application(self):
-        self.enable_mfa(self.staff)
-        self.grant_role(self.staff, HEAD)
+        approver = User.objects.create_user("senior-decline@example.com", "Password-2026!")
+        device = self.enable_mfa(approver)
+        self.grant_role(approver, APPROVER)
         organisation = Organisation.objects.create(
             name="Reapplying Hub Manufacturer", organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
         )
@@ -102,7 +103,16 @@ class ManufacturingReviewFixTests(APITestCase):
         self.application.organisation = organisation
         self.application.source_hub_application = hub_application.id
         self.application.save(update_fields=["organisation", "source_hub_application", "updated_at"])
-        self.client.force_authenticate(self.staff)
+        for area in ("Corporate verification", "Ownership and governance", "Regulatory compliance"):
+            RegisterRecord.objects.create(
+                application=self.application, kind=RegisterRecord.Kind.ASSESSMENT,
+                name=area, area=area, status="Verified",
+            )
+        RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.FACILITY,
+            name="Forge One", status="Verified",
+        )
+        self.client.force_authenticate(approver)
 
         def deliver(request, timeout):
             response = APIClient().generic(
@@ -126,8 +136,9 @@ class ManufacturingReviewFixTests(APITestCase):
         with patch("manufacturing.services.urlopen", side_effect=deliver):
             with self.captureOnCommitCallbacks(execute=True):
                 response = self.client.post(
-                    f"/api/v1/manufacturing/compliance/applications/{self.application.id}/outcome/",
-                    {"outcome": "Declined", "reason": "Required evidence is incomplete."}, format="json",
+                    f"/api/v1/manufacturing/compliance/applications/{self.application.id}/eligibility/",
+                    {"outcome": "Declined", "reason": "Required evidence is incomplete.",
+                     "authority_confirmed": True, "mfa_code": totp.code_at_step(device.secret, totp.current_step())}, format="json",
                 )
         self.assertEqual(response.status_code, 200, response.data)
         hub_application.refresh_from_db()

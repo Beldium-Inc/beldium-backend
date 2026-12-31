@@ -104,7 +104,7 @@ def publish_hub_event(event_type, application, actor, payload, *, correlation_re
     return event
 
 
-def deliver_manufacturing_event(event_id):
+def deliver_manufacturing_event(event_id, *, allow_exhausted=False):
     """Send one signed compliance outbox event to the Manufacturing Hub."""
     from manufacturing.models import ManufacturingIntegrationEvent
 
@@ -115,7 +115,7 @@ def deliver_manufacturing_event(event_id):
         event.delivery_status = "ignored"
         event.save(update_fields=["delivery_status", "updated_at"])
         return False
-    if event.delivery_attempts >= 5:
+    if event.delivery_attempts >= 5 and not allow_exhausted:
         return False
     older_undelivered = ManufacturingIntegrationEvent.objects.filter(
         event_type=event.event_type, record_reference=event.record_reference,
