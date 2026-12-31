@@ -560,8 +560,9 @@ class ProfessionalReviewView(APIView):
                 raise PermissionDenied("Independent delegated approval required; self-approval and reviewer approval are prohibited.")
             if application.recommendation == "Recommend conditional approval" and outcome == "Approved":
                 raise ValidationError("After a conditional recommendation, full approval is not available.")
-            supervisor = ProfessionalEligibilityRecord.objects.filter(user_id=data.get("supervisor_id"), status__in=["Approved", "Conditionally approved"]).order_by("-version").first() if data.get("supervisor_id") else None
-            if outcome == "Conditionally approved" and (not supervisor or supervisor.user_id == application.user_id or (supervisor.valid_until and supervisor.valid_until < date.today())):
+            supervisor_user = User.objects.filter(pk=data["supervisor_id"]).first() if data.get("supervisor_id") else None
+            supervisor = professional_record(supervisor_user, require_mfa=False)
+            if outcome == "Conditionally approved" and (not supervisor or supervisor.user_id == application.user_id):
                 raise ValidationError("An active approved supervisor other than the applicant is required.")
             if outcome in {"Approved", "Conditionally approved"} and (not valid_until or valid_until <= date.today()):
                 raise ValidationError("Eligibility validity must be in the future.")
@@ -627,8 +628,8 @@ class AssignmentView(APIView):
     def post(self, request):
         require_writer(request.user, {HEAD})
         app = get_object_or_404(ProfessionalApplication, pk=request.data.get("professional_application"))
-        pear = app.eligibility_records.filter(status__in=["Approved", "Conditionally approved"]).order_by("-version").first()
-        if not pear or pear.valid_until and pear.valid_until < date.today():
+        pear = professional_record(app.user, require_mfa=False)
+        if not pear or pear.application_id != app.id:
             raise ValidationError("Professional must have active eligibility before assignment.")
         application = get_object_or_404(ManufacturingApplication, pk=request.data.get("application"))
         facility = str(request.data.get("facility_reference", "")).strip()
@@ -645,7 +646,7 @@ class AssignmentView(APIView):
             raise ValidationError("The assigned facility must be a register record for this application.")
         if app.stages.get("12", {}).get("conflict") == "Potential conflict declared":
             raise ValidationError("A declared conflict must be resolved before assignment.")
-        if app.status == "Conditionally approved" and (not pear.supervisor_id or not ProfessionalEligibilityRecord.objects.filter(user=pear.supervisor, status__in=["Approved", "Conditionally approved"]).exists()):
+        if app.status == "Conditionally approved" and not professional_record(pear.supervisor, require_mfa=False):
             raise ValidationError("An active supervisor is required for conditional approval.")
         if AssessmentAssignment.objects.filter(professional=pear, facility_reference=facility, status="Accepted").exists():
             raise ValidationError("Assignment already exists for this professional and facility.")

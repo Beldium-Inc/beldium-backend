@@ -375,3 +375,71 @@ class ManufacturingReviewFixTests(APITestCase):
         self.assertEqual(response.status_code, 201, response.data)
         audit = ComplianceAuditEvent.objects.get(action="Professional renewal requested")
         self.assertEqual(audit.previous_status, "Expired")
+
+    def suspend(self, record):
+        """Add the newer record that a protective action leaves behind."""
+        return ProfessionalEligibilityRecord.objects.create(
+            application=record.application, user=record.user, role=record.role,
+            jurisdiction=record.jurisdiction, status="Suspended", valid_until=record.valid_until,
+            approver=self.staff, version=record.version + 1, rationale="Suspended for review.",
+        )
+
+    def test_suspended_person_cannot_be_chosen_as_supervisor(self):
+        senior = User.objects.create_user("supervisor-senior@example.com", "Password-2026!")
+        device = self.enable_mfa(senior)
+        self.grant_role(senior, APPROVER)
+        supervisor = User.objects.create_user("supervisor-mfg@example.com", "Password-2026!")
+        record = self.grant_role(supervisor, "Corporate Verification Officer")
+        suspended = self.suspend(record)
+        application = ProfessionalApplication.objects.create(
+            user=self.applicant, role="Corporate Verification Officer",
+            classification="Beldium compliance personnel", institution="Beldium", jurisdiction="Nigeria",
+            status="Awaiting independent approval", recommendation="Recommend conditional approval",
+            reviewer=self.staff,
+        )
+        url = f"/api/v1/manufacturing/compliance/professionals/{application.id}/"
+        payload = {
+            "action": "approve", "outcome": "Conditionally approved", "reason": "Supervised start.",
+            "authority": ["Corporate verification"], "jurisdiction": "Nigeria",
+            "valid_until": (timezone.localdate() + timedelta(days=30)).isoformat(),
+            "supervisor_id": str(supervisor.id),
+        }
+        self.client.force_authenticate(senior)
+        refused = self.client.post(url, {
+            **payload, "mfa_code": totp.code_at_step(device.secret, totp.current_step()),
+        }, format="json")
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertIn("supervisor", str(refused.data).lower())
+
+        suspended.delete()
+        accepted = self.client.post(url, {
+            **payload, "mfa_code": totp.code_at_step(device.secret, totp.current_step() + 1),
+        }, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+
+    def test_suspended_person_cannot_be_given_an_assignment(self):
+        head = User.objects.create_user("assignment-head@example.com", "Password-2026!")
+        self.enable_mfa(head)
+        self.grant_role(head, HEAD)
+        inspector = User.objects.create_user("assignment-inspector@example.com", "Password-2026!")
+        record = self.grant_role(inspector, "Industrial Facility Inspector")
+        professional = record.application
+        professional.process_scope, professional.material_scope = "Assembly", "Lithium"
+        professional.save(update_fields=["process_scope", "material_scope", "updated_at"])
+        facility = RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.FACILITY, name="Forge One",
+        )
+        suspended = self.suspend(record)
+        url = "/api/v1/manufacturing/compliance/assignments/"
+        payload = {
+            "professional_application": str(professional.id), "application": str(self.application.id),
+            "facility_reference": facility.reference, "jurisdiction": "Nigeria",
+            "process_scope": "Assembly", "material_scope": "Lithium", "conflict_checked": True,
+        }
+        self.client.force_authenticate(head)
+        refused = self.client.post(url, payload, format="json")
+        self.assertEqual(refused.status_code, 400, refused.data)
+
+        suspended.delete()
+        accepted = self.client.post(url, payload, format="json")
+        self.assertEqual(accepted.status_code, 201, accepted.data)
