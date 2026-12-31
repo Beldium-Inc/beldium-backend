@@ -209,8 +209,32 @@ class InstitutionApplicationView(APIView):
                 org = organisation
             institution, _ = ManufacturingInstitution.objects.get_or_create(organisation=org)
             application = current_institution_application(institution)
-            if not application:
-                application = InstitutionApplication.objects.create(institution=institution, applicant=request.user, path=path)
+            started = application is None
+            if started:
+                # The desk holds one open application per institution name until it is
+                # Declined or Withdrawn. Say so here, not after all 18 stages.
+                from manufacturing.models import ManufacturingApplication
+                held = ManufacturingApplication.objects.filter(
+                    institution_name__iexact=org.name,
+                ).exclude(status__in=["Declined", "Withdrawn"]).first()
+                closed = institution.applications.order_by("-created_at").first()
+                has_appointment = active_appointments(request.user).filter(
+                    institution=institution, role="Institutional Administrator",
+                ).exists()
+                if held and path == "new":
+                    # This person has no link to that application yet, so give nothing away about it.
+                    raise ValidationError({"name": "The compliance desk already holds an application under this name. Contact the desk before registering."})
+                if held and (has_appointment or not closed):
+                    raise ValidationError(
+                        f"The compliance desk already holds an application for this institution, {held.reference}, "
+                        f"with the status {held.status}. Contact the desk about that application. "
+                        "A new one can start after it is declined or withdrawn."
+                    )
+                if held:
+                    # Another administrator still needs to get in, so show them what is there.
+                    application, started = closed, False
+                else:
+                    application = InstitutionApplication.objects.create(institution=institution, applicant=request.user, path=path)
             if not HubAppointment.objects.filter(institution=institution, user=request.user, role="Institutional Administrator", status="Approved").exists():
                 appointment = HubAppointment.objects.create(
                     institution=institution, user=request.user, role="Institutional Administrator", status="Approved",
@@ -219,7 +243,8 @@ class InstitutionApplicationView(APIView):
             else:
                 appointment = HubAppointment.objects.filter(institution=institution, user=request.user, role="Institutional Administrator", status="Approved").first()
             HubContext.objects.update_or_create(user=request.user, defaults={"appointment": appointment})
-            record_action(appointment, request.user, "Manufacturing institution application started", application.reference, "", application.status, {"path": path})
+            if started:
+                record_action(appointment, request.user, "Manufacturing institution application started", application.reference, "", application.status, {"path": path})
         return Response({"institution": {"id": str(institution.id), "organisation_id": str(org.id), "name": org.name}, "application": application_data(application), "context": context_payload(appointment)}, status=status.HTTP_201_CREATED)
 
     def patch(self, request):

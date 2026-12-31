@@ -893,3 +893,46 @@ class ManufacturingHubApplicationTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         desk.refresh_from_db()
         self.assertEqual(desk.status, "Assessment in progress")
+
+    def test_new_application_is_refused_at_the_start_while_the_desk_holds_one(self):
+        payload = {"path": "existing", "organisation_id": str(self.organisation.id)}
+        row, desk = self.make_application("Conditionally approved", "Conditionally approved")
+        for hub_status, desk_status in (
+            ("Conditionally approved", "Conditionally approved"), ("Suspended", "Restricted"), ("Deferred", "Deferred"),
+        ):
+            InstitutionApplication.objects.filter(pk=row.pk).update(status=hub_status)
+            ManufacturingApplication.objects.filter(pk=desk.pk).update(status=desk_status)
+            response = self.client.post(self.url, payload, format="json")
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertIn(desk.reference, str(response.data))
+        self.assertEqual(InstitutionApplication.objects.count(), 1)
+
+        InstitutionApplication.objects.filter(pk=row.pk).update(status="Declined")
+        ManufacturingApplication.objects.filter(pk=desk.pk).update(status="Declined")
+        response = self.client.post(self.url, payload, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(InstitutionApplication.objects.count(), 2)
+
+    def test_second_administrator_can_open_the_hub_while_the_desk_holds_the_application(self):
+        row, _ = self.make_application("Conditionally approved", "Conditionally approved")
+        second = self.make_admin("application-second-admin@example.com")
+        response = self.client_for(second).post(
+            self.url, {"path": "existing", "organisation_id": str(self.organisation.id)}, format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["application"]["id"], str(row.id))
+        self.assertEqual(InstitutionApplication.objects.count(), 1)
+        self.assertEqual(self.client_for(second).get("/api/v1/manufacturing/hub/context/").status_code, 200)
+
+    def test_new_institution_is_refused_when_the_desk_already_holds_its_name(self):
+        desk = ManufacturingApplication.objects.create(
+            institution_name="Paper Application Manufacturer", location="Lagos", classification="Manufacturer",
+        )
+        response = self.client.post(
+            self.url,
+            {"path": "new", "name": "Paper application manufacturer", "registration_number": "RC-902"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertNotIn(desk.reference, str(response.data))
+        self.assertFalse(Organisation.objects.filter(name__iexact="Paper application manufacturer").exists())
