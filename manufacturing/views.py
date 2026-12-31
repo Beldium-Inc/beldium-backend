@@ -391,6 +391,7 @@ class MonitoringView(APIView):
             raise PermissionDenied("Only a Continuous Monitoring Officer may close a corrective action after review.")
         if role not in {HEAD, MONITORING, APPEALS}:
             raise PermissionDenied("Monitoring authority is required.")
+        require_writer(request.user, {HEAD, MONITORING, APPEALS})
         previous = row.status
         row.status = outcome
         row.reviewed_by = request.user if outcome == "Under review" or outcome == "Closed" else row.reviewed_by

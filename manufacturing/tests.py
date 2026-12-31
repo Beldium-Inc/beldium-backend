@@ -443,3 +443,21 @@ class ManufacturingReviewFixTests(APITestCase):
         suspended.delete()
         accepted = self.client.post(url, payload, format="json")
         self.assertEqual(accepted.status_code, 201, accepted.data)
+
+    def test_conditionally_approved_officer_cannot_record_a_monitoring_outcome(self):
+        officer = User.objects.create_user("supervised-monitor@example.com", "Password-2026!")
+        self.enable_mfa(officer)
+        record = self.grant_role(officer, MONITORING)
+        record.status = "Conditionally approved"
+        record.save(update_fields=["status", "updated_at"])
+        row = MonitoringRecord.objects.create(
+            kind="monitoring", application=self.application, name="Site check",
+            scope="Plant one", finding="Control gap", status="Under review", created_by=self.staff,
+        )
+        self.client.force_authenticate(officer)
+        url = f"/api/v1/manufacturing/compliance/monitoring/{row.id}/"
+        self.assertEqual(self.client.get(url).status_code, 200)
+        response = self.client.patch(url, {"outcome": "Restricted", "reason": "Gap found."}, format="json")
+        self.assertEqual(response.status_code, 403, response.data)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "Under review")
