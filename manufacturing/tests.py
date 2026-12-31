@@ -69,6 +69,9 @@ class ManufacturingReviewFixTests(APITestCase):
             class Result:
                 status = 200
 
+                def read(self):
+                    return response.content
+
                 def __enter__(self):
                     return self
 
@@ -124,6 +127,9 @@ class ManufacturingReviewFixTests(APITestCase):
 
             class Result:
                 status = 200
+
+                def read(self):
+                    return response.content
 
                 def __enter__(self):
                     return self

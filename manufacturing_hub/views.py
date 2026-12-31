@@ -37,6 +37,13 @@ from manufacturing_hub.services import (
 )
 
 User = get_user_model()
+# Outcomes that decide an institution's eligibility. The other statuses the desk
+# sends only say how far the application has come.
+ELIGIBILITY_DECISIONS = {
+    "Approved": "Verified", "Verified": "Verified",
+    "Conditionally approved": "Conditional",
+    "Restricted": "Restricted", "Deferred": "Restricted", "Declined": "Restricted",
+}
 ADMIN_ROLES = {"owner", "admin"}
 PROFESSIONAL_DOCS = {
     "quality": {"Appointment", "Identity", "Quality competency", "Release authority"},
@@ -948,7 +955,10 @@ class HubIntegrationView(APIView):
             if prior:
                 if prior.payload_hash != payload_hash:
                     raise ValidationError("An event identifier cannot be reused with different content.")
-                return Response({"accepted": True, "duplicate": True})
+                # An eligibility event that left no decision in the history was ignored
+                # the first time. Say so again, in case the first answer was lost.
+                ignored = kind == "eligibility" and not institution.decision_history.filter(event_id=event_id).exists()
+                return Response({"accepted": True, "duplicate": True, **({"superseded": True} if ignored else {})})
             if HubIntegrationInbox.objects.filter(source=source, idempotency_key=key).exists():
                 raise ValidationError("The idempotency key was already used by another event.")
             HubIntegrationInbox.objects.create(event_id=event_id, source=source, idempotency_key=key, schema_version=schema, payload_hash=payload_hash)
@@ -959,6 +969,7 @@ class HubIntegrationView(APIView):
                     raise ValidationError({"payload.value": "The decision value is not supported."})
                 source_application = ""
                 source_version = None
+                newest = True
                 if kind == "eligibility":
                     source_application = str(envelope.get("record", "")).strip()
                     try:
@@ -967,17 +978,26 @@ class HubIntegrationView(APIView):
                         raise ValidationError({"recordVersion": "Eligibility events require a positive source version."})
                     if not source_application or source_version < 1:
                         raise ValidationError({"recordVersion": "Eligibility events require an application reference and positive source version."})
-                    prior_versions = []
-                    for decision in institution.decision_history.filter(kind=kind).only("payload"):
-                        if decision.payload.get("_source_application") == source_application:
-                            prior_versions.append(int(decision.payload.get("_source_version", 0)))
-                    if prior_versions and source_version <= max(prior_versions):
+                    prior = [
+                        (str(decision.payload.get("value", "")).strip(), int(decision.payload.get("_source_version", 0)))
+                        for decision in institution.decision_history.filter(kind=kind).only("payload")
+                        if decision.payload.get("_source_application") == source_application
+                    ]
+                    newest = all(source_version > version for _, version in prior)
+                    # Only a newer decision puts a decision out of date. A request for
+                    # information sent after it must not make the hub drop a restriction.
+                    if value in ELIGIBILITY_DECISIONS:
+                        current = all(source_version > version for earlier, version in prior if earlier in ELIGIBILITY_DECISIONS)
+                    else:
+                        current = newest
+                    if not current:
                         return Response({"accepted": True, "superseded": True})
                 raw_value = value
                 if kind == "eligibility":
                     from manufacturing.models import ManufacturingApplication
                     desk_application = get_object_or_404(ManufacturingApplication, reference=source_application, organisation=institution.organisation)
-                    if desk_application.source_hub_application:
+                    # A decision that arrives late keeps the newer status of the application.
+                    if desk_application.source_hub_application and newest:
                         app = get_object_or_404(InstitutionApplication, pk=desk_application.source_hub_application, institution=institution)
                         app_status = {
                             "Approved": "Approved",
@@ -997,11 +1017,7 @@ class HubIntegrationView(APIView):
                         app.status = app_status
                         app.version += 1
                         app.save(update_fields=["status", "version", "updated_at"])
-                    eligibility_value = {
-                        "Approved": "Verified", "Verified": "Verified",
-                        "Conditionally approved": "Conditional",
-                        "Restricted": "Restricted", "Deferred": "Restricted", "Declined": "Restricted",
-                    }.get(raw_value)
+                    eligibility_value = ELIGIBILITY_DECISIONS.get(raw_value)
                     value = eligibility_value or raw_value
                     if eligibility_value:
                         institution.eligibility = eligibility_value

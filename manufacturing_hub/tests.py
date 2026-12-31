@@ -56,6 +56,9 @@ class ManufacturingHubComplianceEventTests(TestCase):
             class Response:
                 status = 200
 
+                def read(self):
+                    return response.content
+
                 def __enter__(self):
                     return self
 
@@ -152,6 +155,9 @@ class ManufacturingHubComplianceEventTests(TestCase):
         class Response:
             status = 200
 
+            def read(self):
+                return b'{"accepted": true}'
+
             def __enter__(self):
                 return self
 
@@ -200,6 +206,9 @@ class ManufacturingHubComplianceEventTests(TestCase):
 
             class Response:
                 status = 200
+
+                def read(self):
+                    return response.content
 
                 def __enter__(self):
                     return self
@@ -286,6 +295,9 @@ class ManufacturingHubComplianceEventTests(TestCase):
         class Response:
             status = 200
 
+            def read(self):
+                return b'{"accepted": true}'
+
             def __enter__(self):
                 return self
 
@@ -311,6 +323,122 @@ class ManufacturingHubComplianceEventTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(older.delivery_status, "delivered")
         self.assertEqual(older.delivery_attempts, 6)
+
+    def deliver_to_hub(self, request, timeout):
+        """Stand in for the network only: the real hub view answers the request."""
+        response = APIClient().generic(
+            "POST", urlparse(request.full_url).path, data=request.data,
+            content_type="application/json",
+            HTTP_X_BELDIUM_SIGNATURE=request.get_header("X-beldium-signature"),
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+
+        class Response:
+            status = 200
+
+            def read(self):
+                return response.content
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        return Response()
+
+    def make_actor_head(self):
+        AuthenticatorDevice.objects.create(
+            user=self.actor, secret=totp.generate_secret(), confirmed_at=timezone.now(),
+        )
+        application = ComplianceProfessionalApplication.objects.create(
+            user=self.actor, role="Head of Manufacturing Compliance",
+            classification="Beldium compliance personnel", institution="Beldium",
+            jurisdiction="Nigeria", status="Approved",
+        )
+        ComplianceEligibilityRecord.objects.create(
+            application=application, user=self.actor, role="Head of Manufacturing Compliance",
+            jurisdiction="Nigeria", status="Approved", valid_until=timezone.localdate() + timedelta(days=30),
+            approver=self.actor, version=1, rationale="Test authority.",
+        )
+        client = APIClient()
+        client.force_authenticate(self.actor)
+        return client
+
+    def exhausted_event(self, value):
+        """A signed event that used all five attempts while the hub was unavailable."""
+        with patch("manufacturing.services.urlopen", side_effect=OSError("Hub unavailable")):
+            with self.captureOnCommitCallbacks(execute=True):
+                event = publish_hub_event("eligibility", self.application, self.actor, {"value": value})
+        event.refresh_from_db()
+        event.delivery_attempts, event.delivery_status = 5, "failed"
+        event.save(update_fields=["delivery_attempts", "delivery_status", "updated_at"])
+        self.application.version += 1
+        self.application.save(update_fields=["version", "updated_at"])
+        return event
+
+    def send_newer(self, value):
+        with patch("manufacturing.services.urlopen", side_effect=self.deliver_to_hub):
+            with self.captureOnCommitCallbacks(execute=True):
+                event = publish_hub_event("eligibility", self.application, self.actor, {"value": value})
+        event.refresh_from_db()
+        return event
+
+    def test_decision_sent_again_counts_after_a_newer_information_request(self):
+        hub_application = InstitutionApplication.objects.create(
+            institution=self.institution, applicant=self.actor, path="new", status="Pending independent assessment",
+        )
+        self.application.source_hub_application = hub_application.id
+        self.application.save(update_fields=["source_hub_application", "updated_at"])
+        head = self.make_actor_head()
+        restriction = self.exhausted_event("Restricted")
+        self.assertEqual(self.send_newer("Additional information required").delivery_status, "delivered")
+
+        with patch("manufacturing.services.urlopen", side_effect=self.deliver_to_hub):
+            response = head.post(
+                f"/api/v1/manufacturing/compliance/events/{restriction.event_id}/retry/", {}, format="json",
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], "delivered")
+        self.institution.refresh_from_db()
+        hub_application.refresh_from_db()
+        self.assertEqual(self.institution.eligibility, "Restricted")
+        self.assertEqual(hub_application.status, "Additional information required")
+
+    def test_decision_the_hub_ignored_is_not_recorded_as_delivered(self):
+        head = self.make_actor_head()
+        older = self.exhausted_event("Restricted")
+        self.assertEqual(self.send_newer("Conditionally approved").delivery_status, "delivered")
+        url = f"/api/v1/manufacturing/compliance/events/{older.event_id}/retry/"
+
+        with patch("manufacturing.services.urlopen", side_effect=self.deliver_to_hub):
+            response = head.post(url, {}, format="json")
+            self.assertEqual(response.data["status"], "superseded", response.data)
+            # The same event sent once more, as when the first answer never arrived.
+            ManufacturingIntegrationEvent.objects.filter(pk=older.pk).update(delivery_status="failed")
+            response = head.post(url, {}, format="json")
+            self.assertEqual(response.data["status"], "superseded", response.data)
+        self.institution.refresh_from_db()
+        self.assertEqual(self.institution.eligibility, "Conditional")
+
+    def test_answer_that_does_not_confirm_the_event_counts_as_failed(self):
+        class Response:
+            status = 200
+
+            def read(self):
+                return b"<html>Maintenance</html>"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with patch("manufacturing.services.urlopen", return_value=Response()):
+            with self.captureOnCommitCallbacks(execute=True):
+                event = publish_hub_event("eligibility", self.application, self.actor, {"value": "Approved"})
+        event.refresh_from_db()
+        self.assertEqual(event.delivery_status, "failed")
 
 
 class ManufacturingHubSectionFourTests(TestCase):

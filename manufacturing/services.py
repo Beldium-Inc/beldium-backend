@@ -148,12 +148,21 @@ def deliver_manufacturing_event(event_id, *, allow_exhausted=False):
         with urlopen(request, timeout=5) as response:
             if not 200 <= response.status < 300:
                 raise RuntimeError(f"Manufacturing Hub returned HTTP {response.status}.")
+            answer = json.loads(response.read())
+            if not isinstance(answer, dict) or answer.get("accepted") is not True:
+                raise RuntimeError("The Manufacturing Hub did not confirm the event.")
     except Exception:
         event.delivery_status = "failed"
         event.save(update_fields=["delivery_status", "updated_at"])
         logger.exception("Manufacturing Hub delivery failed for event %s", event.event_id)
         if event.delivery_attempts >= 5:
             notify_delivery_exhausted(event)
+        return False
+    if answer.get("superseded") is True:
+        # The hub holds something newer and changed nothing, so do not call it delivered.
+        event.delivery_status = "superseded"
+        event.save(update_fields=["delivery_status", "updated_at"])
+        logger.warning("Manufacturing Hub ignored event %s because it holds a newer one", event.event_id)
         return False
     event.delivery_status = "delivered"
     event.save(update_fields=["delivery_status", "updated_at"])
