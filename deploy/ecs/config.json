@@ -18,7 +18,8 @@
     "DEFAULT_FROM_EMAIL",
     "EMAIL_HOST_PASSWORD",
     "AWS_STORAGE_BUCKET_NAME",
-    "NUM_PROXIES"
+    "NUM_PROXIES",
+    "MANUFACTURING_INTEGRATION_SECRET"
   ],
   "roles": {
     "web": {

@@ -313,9 +313,10 @@ EMAIL_HOST_PASSWORD=<Resend API key>
 CAREERS_NOTIFY_EMAIL=support@beldium.com
 AWS_STORAGE_BUCKET_NAME=beldium-staging-uploads
 NUM_PROXIES=1
+MANUFACTURING_INTEGRATION_SECRET=<python3 -c "import secrets; print(secrets.token_urlsafe(64))">
 ```
 
-For staging, use staging hostnames (for example `api-staging.beldium.com` and staging frontend origins) if you have them. `ECS_SERVICE_HOST` starts as a placeholder. AWS assigns the real host when the service is created, in a random form like `be-<32 hex characters>.ecs.us-east-1.on.aws` (not the service name). Step 13 replaces the placeholder. Use a **different** `SECRET_KEY` for each environment.
+For staging, use staging hostnames (for example `api-staging.beldium.com` and staging frontend origins) if you have them. `ECS_SERVICE_HOST` starts as a placeholder. AWS assigns the real host when the service is created, in a random form like `be-<32 hex characters>.ecs.us-east-1.on.aws` (not the service name). Step 13 replaces the placeholder. Use a **different** `SECRET_KEY` and `MANUFACTURING_INTEGRATION_SECRET` for each environment. `MANUFACTURING_INTEGRATION_SECRET` signs what the manufacturing desk and the Manufacturing Hub send each other.
 
 Load it:
 
@@ -325,7 +326,7 @@ while IFS='=' read -r name value; do
   aws ssm put-parameter --name "/beldium/$ENV/$name" --type SecureString --value "$value" --overwrite >/dev/null \
     && echo "set $name"
 done < ~/beldium-$ENV.params
-aws ssm get-parameters-by-path --path /beldium/$ENV/ --query 'Parameters[].Name' --output text | tr '\t' '\n' | wc -l   # expect 15
+aws ssm get-parameters-by-path --path /beldium/$ENV/ --query 'Parameters[].Name' --output text | tr '\t' '\n' | wc -l   # at least the 16 that deploy/ecs/config.json lists
 ```
 
 Store the file in your password manager, then delete it from disk.

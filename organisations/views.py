@@ -5,7 +5,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from django.conf import settings
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
@@ -546,32 +546,50 @@ class JoinRequestViewSet(viewsets.ModelViewSet):
             )
         serializer = JoinRequestDecisionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        manufacturing_institution = hasattr(join_request.organisation, "manufacturing_hub_profile")
+        approved_role = serializer.validated_data.get("role", join_request.requested_role)
+        if serializer.validated_data["decision"] == "approved" and approved_role == MembershipRole.OWNER:
+            raise PermissionDenied("Ownership cannot be granted through a join request.")
+        if join_request.status == "pending" and serializer.validated_data["decision"] == "approved" and manufacturing_institution:
+            from manufacturing_hub.models import HUB_ROLES
+            if join_request.job_title.strip() not in HUB_ROLES:
+                raise ValidationError({"role": "Choose a valid Manufacturing Hub role before approving this join request."})
         join_request.status = serializer.validated_data["decision"]
         join_request.decision_notes = serializer.validated_data.get("notes", "")
         join_request.decided_by = request.user
         join_request.decided_at = timezone.now()
         join_request.save(update_fields=["status", "decision_notes", "decided_by", "decided_at", "updated_at"])
         if join_request.status == "approved":
-            approved_role = serializer.validated_data.get("role", join_request.requested_role)
-            if approved_role == MembershipRole.OWNER:
-                raise PermissionDenied("Ownership cannot be granted through a join request.")
-            OrganisationMembership.objects.update_or_create(
-                organisation=join_request.organisation,
-                user=join_request.requester,
-                defaults={
-                    "role": approved_role,
-                    "title": join_request.job_title,
-                    "employee_id": join_request.employee_id,
-                    "is_active": True,
-                    "suspended_at": None,
-                    "approved_by": request.user,
-                    "approved_at": join_request.decided_at,
-                },
-            )
+            if manufacturing_institution:
+                from manufacturing_hub.models import ProfessionalApplication
+                institution = join_request.organisation.manufacturing_hub_profile
+                application = ProfessionalApplication.objects.filter(
+                    institution=institution, user=join_request.requester,
+                    status__in=["Draft", "Additional information required"],
+                ).order_by("-created_at").first()
+                if application is None:
+                    ProfessionalApplication.objects.create(
+                        institution=institution, user=join_request.requester,
+                        role=join_request.job_title.strip(), status="Draft",
+                    )
+            else:
+                OrganisationMembership.objects.update_or_create(
+                    organisation=join_request.organisation,
+                    user=join_request.requester,
+                    defaults={
+                        "role": approved_role,
+                        "title": join_request.job_title,
+                        "employee_id": join_request.employee_id,
+                        "is_active": True,
+                        "suspended_at": None,
+                        "approved_by": request.user,
+                        "approved_at": join_request.decided_at,
+                    },
+                )
         record_event(request, f"membership.join_request_{join_request.status}", organisation=join_request.organisation, request_id=str(join_request.id))
         requester = join_request.requester
         approved = join_request.status == "approved"
-        granted_role = MembershipRole(approved_role).label if approved else join_request.get_requested_role_display()
+        granted_role = join_request.job_title if approved and manufacturing_institution else MembershipRole(approved_role).label if approved else join_request.get_requested_role_display()
         transaction.on_commit(lambda: enqueue_account_email(
             "send_join_request_decided_email",
             requester.email,
