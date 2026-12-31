@@ -789,8 +789,8 @@ class HubJourneyView(APIView):
         elif step == "dispatch":
             row.dispatched, row.dispatch_reference = row.released, row.dispatch_reference or "DSP-" + row.reference
         elif step == "delivery":
-            quantity = number(request.data.get("quantity"), "quantity")
             remaining = row.dispatched - row.delivered_quantity
+            quantity = number(request.data.get("quantity", remaining), "quantity")
             if quantity <= 0 or quantity > remaining:
                 raise ValidationError({"quantity": f"Enter a delivery quantity above zero and no greater than the remaining {remaining} tonnes."})
             row.delivered_quantity += quantity

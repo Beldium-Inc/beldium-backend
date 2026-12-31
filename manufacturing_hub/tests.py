@@ -550,6 +550,15 @@ class ManufacturingHubSectionFourTests(TestCase):
         repeated = self.client.post(url, {"step": "delivery", "quantity": "1"}, format="json")
         self.assertEqual(repeated.status_code, 400)
 
+    def test_delivery_without_a_quantity_accepts_all_that_remains(self):
+        url = f"/api/v1/manufacturing/hub/journeys/{self.journey.reference}/steps/"
+        first = self.client.post(url, {"step": "delivery", "quantity": "4"}, format="json")
+        self.assertEqual(first.status_code, 200, first.data)
+        rest = self.client.post(url, {"step": "delivery"}, format="json")
+        self.assertEqual(rest.status_code, 200, rest.data)
+        self.assertEqual(str(rest.data["delivered_quantity"]), "10.000")
+        self.assertTrue(rest.data["delivered"])
+
     def test_manufacturing_join_must_complete_professional_application_before_role_access(self):
         institution_org = Organisation.objects.create(
             name="Joinable Manufacturer", organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
