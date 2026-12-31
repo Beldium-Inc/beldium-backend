@@ -14,7 +14,7 @@ from manufacturing.models import (
 )
 from manufacturing.permissions import APPEALS, APPROVER, HEAD, INTAKE, MONITORING, current_role
 from manufacturing_hub.models import InstitutionApplication, ManufacturingInstitution
-from organisations.models import Organisation, OrganisationType
+from organisations.models import MembershipRole, Organisation, OrganisationMembership, OrganisationType
 
 
 class ManufacturingReviewFixTests(APITestCase):
@@ -577,3 +577,65 @@ class ManufacturingReviewFixTests(APITestCase):
         self.assertEqual(response.status_code, 403, response.data)
         row.refresh_from_db()
         self.assertEqual(row.status, "Under review")
+
+    def test_institution_is_told_when_the_desk_withdraws_its_application(self):
+        intake = User.objects.create_user("withdraw-intake@example.com", "Password-2026!")
+        self.enable_mfa(intake)
+        self.grant_role(intake, INTAKE)
+        organisation = Organisation.objects.create(
+            name="Withdrawn Hub Manufacturer", organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
+        )
+        OrganisationMembership.objects.create(
+            organisation=organisation, user=self.applicant, role=MembershipRole.OWNER, is_active=True,
+        )
+        self.applicant.portal = "manufacturing"
+        self.applicant.save(update_fields=["portal"])
+        institution = ManufacturingInstitution.objects.create(organisation=organisation)
+        hub_application = InstitutionApplication.objects.create(
+            institution=institution, applicant=self.applicant, path="new", status="Pending independent assessment",
+        )
+        self.application.organisation = organisation
+        self.application.source_hub_application = hub_application.id
+        self.application.save(update_fields=["organisation", "source_hub_application", "updated_at"])
+
+        def deliver(request, timeout):
+            response = APIClient().generic(
+                "POST", urlparse(request.full_url).path, data=request.data,
+                content_type="application/json",
+                HTTP_X_BELDIUM_SIGNATURE=request.get_header("X-beldium-signature"),
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+
+            class Result:
+                status = 200
+
+                def read(self):
+                    return response.content
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+            return Result()
+
+        url = f"/api/v1/manufacturing/compliance/applications/{self.application.id}/outcome/"
+        payload = {"outcome": "Withdrawn", "reason": "The institution asked us to close it."}
+        self.client.force_authenticate(self.applicant)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 403)
+        self.client.force_authenticate(intake)
+        with patch("manufacturing.services.urlopen", side_effect=deliver):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        hub_application.refresh_from_db()
+        self.assertEqual(hub_application.status, "Withdrawn")
+
+        self.client.force_authenticate(self.applicant)
+        started = self.client.post(
+            "/api/v1/manufacturing/hub/applications/institution/",
+            {"path": "existing", "organisation_id": str(organisation.id)}, format="json",
+        )
+        self.assertEqual(started.status_code, 201, started.data)
+        self.assertNotEqual(started.data["application"]["id"], str(hub_application.id))
