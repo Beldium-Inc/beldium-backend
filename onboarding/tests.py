@@ -163,11 +163,19 @@ class ParticipantTests(OnboardingTestCase):
     def setUp(self):
         super().setUp()
         self.owner = make_user("owner@jos.test", first_name="Ada", last_name="Obi")
+        self.org = Organisation.objects.create(
+            name="Jos Processing Ltd", organisation_type=OrganisationType.PROCESSING_COMPANY,
+        )
+        OrganisationMembership.objects.create(
+            organisation=self.org, user=self.owner, role=MembershipRole.OWNER,
+        )
+        # These tests exercise the retained legacy section endpoints. New
+        # processing registrations use the eight-step flow and are covered in
+        # test_sector_portals.py.
+        self.application = ParticipantApplication.objects.create(
+            organisation=self.org, sector="processing", flow_version=1, created_by=self.owner,
+        )
         self.client.force_authenticate(self.owner)
-        response = self.client.post(reverse("participant-application-list"), {"sector": "processing", "name": "Jos Processing Ltd"})
-        self.assertEqual(response.status_code, 201, response.data)
-        self.application = ParticipantApplication.objects.get(pk=response.data["id"])
-        self.org = self.application.organisation
         self.staff = make_user("staff@jos.test")
         OrganisationMembership.objects.create(organisation=self.org, user=self.staff, role=MembershipRole.MEMBER)
         self.outsider = make_user("outsider@kano.test")
@@ -196,7 +204,7 @@ class ParticipantTests(OnboardingTestCase):
             if required:
                 self.assertEqual(self.upload(self.owner, title).status_code, 201)
 
-    def test_register_makes_the_caller_the_active_owner(self):
+    def test_legacy_draft_has_an_active_owner_and_starts_unverified(self):
         self.assertEqual(self.org.organisation_type, OrganisationType.PROCESSING_COMPANY)
         membership = OrganisationMembership.objects.get(organisation=self.org, user=self.owner)
         self.assertEqual(membership.role, MembershipRole.OWNER)
