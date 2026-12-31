@@ -750,7 +750,7 @@ class InsuranceComplianceCaseView(APIView):
                 app.status = InsuranceApplicationStatus.INTAKE
                 app.save(update_fields=["status", "updated_at"])
             return Response({"id": str(case.id), "status": case.status}, status=201 if created else 200)
-        case = get_object_or_404(InsuranceComplianceCase.objects.select_for_update().select_related("application__institution"), pk=case_id)
+        case = get_object_or_404(InsuranceComplianceCase.objects.select_for_update(of=("self",)).select_related("application__institution"), pk=case_id)
         action = request.data.get("action")
         if action == "assign":
             if not (request.user.is_staff or request.user.is_superuser):
