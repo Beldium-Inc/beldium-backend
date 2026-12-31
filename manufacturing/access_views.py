@@ -50,6 +50,14 @@ def _invite_json(row, code=""):
     return data
 
 
+def expire_old_invitations(email):
+    """Close invitations for this email whose date has passed, so a new one can be issued."""
+    now = timezone.now()
+    ProfessionalInvitation.objects.filter(
+        email__iexact=email, status="Issued", expires_at__lte=now,
+    ).update(status="Expired", updated_at=now)
+
+
 class ProfessionalApplicationMeView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -237,9 +245,7 @@ class InvitationView(APIView):
             raise ValidationError({"email": "This person already has a Beldium identity. Ask them to request entitlement instead."})
         if ProfessionalInvitation.objects.filter(email__iexact=email, status="Issued", expires_at__gt=timezone.now()).exists():
             raise ValidationError({"email": "An active invitation already exists for this email."})
-        ProfessionalInvitation.objects.filter(
-            email__iexact=email, status="Issued", expires_at__lte=timezone.now(),
-        ).update(status="Expired", updated_at=timezone.now())
+        expire_old_invitations(email)
         if institution:
             attrs.update({"role": "Industrial Facility Inspector", "classification": "External assessment institution", "institution": institution.name, "external_institution": institution})
         code = secrets.token_urlsafe(32)
@@ -305,6 +311,9 @@ class AccessRequestView(APIView):
             if outcome == "Approved for onboarding":
                 if User.objects.filter(email__iexact=row.email).exists():
                     raise ValidationError("The requester's email now has an identity. Ask for an entitlement request.")
+                if ProfessionalInvitation.objects.filter(email__iexact=row.email, status="Issued", expires_at__gt=timezone.now()).exists():
+                    raise ValidationError("An active invitation already exists for this email. Revoke it before approving this request.")
+                expire_old_invitations(row.email)
                 code = secrets.token_urlsafe(32)
                 row.invitation = ProfessionalInvitation.objects.create(
                     code_hash=__import__("hashlib").sha256(code.encode()).hexdigest(), email=row.email,
@@ -419,7 +428,12 @@ class ProfessionalRenewalView(APIView):
     def post(self, request):
         latest = ProfessionalApplication.objects.filter(user=request.user).order_by("-created_at").first()
         pear = ProfessionalEligibilityRecord.objects.filter(user=request.user).select_related("application").order_by("-created_at", "-version").first()
-        if not latest or not pear or pear.status not in {"Expired", "Suspended"}:
+        # Nothing changes the status on the day an approval runs out, so read the date as well.
+        ran_out = bool(
+            pear and pear.status in {"Approved", "Conditionally approved"}
+            and pear.valid_until and pear.valid_until < timezone.localdate()
+        )
+        if not latest or not pear or not (ran_out or pear.status in {"Expired", "Suspended"}):
             raise ValidationError("Only an expired or suspended professional may request renewal.")
         if ProfessionalApplication.objects.filter(user=request.user, status__in=["Draft", "Pending assessment", "Awaiting independent approval", "Additional evidence required", "Entitlement required"]).exists():
             raise ValidationError("A manufacturing professional application is already in progress.")
@@ -429,7 +443,7 @@ class ProfessionalRenewalView(APIView):
             process_scope=pear.application.process_scope, material_scope=pear.application.material_scope,
             stages=pear.application.stages, current_stage=11, status="Additional evidence required",
         )
-        audit_action(request.user, "Professional renewal requested", application.reference, pear.status, application.status)
+        audit_action(request.user, "Professional renewal requested", application.reference, "Expired" if ran_out else pear.status, application.status)
         return Response({"id": str(application.id), "reference": application.reference, "status": application.status, "resume_stage": 12}, status=status.HTTP_201_CREATED)
 
 
@@ -546,8 +560,9 @@ class ProfessionalReviewView(APIView):
                 raise PermissionDenied("Independent delegated approval required; self-approval and reviewer approval are prohibited.")
             if application.recommendation == "Recommend conditional approval" and outcome == "Approved":
                 raise ValidationError("After a conditional recommendation, full approval is not available.")
-            supervisor = ProfessionalEligibilityRecord.objects.filter(user_id=data.get("supervisor_id"), status__in=["Approved", "Conditionally approved"]).order_by("-version").first() if data.get("supervisor_id") else None
-            if outcome == "Conditionally approved" and (not supervisor or supervisor.user_id == application.user_id or (supervisor.valid_until and supervisor.valid_until < date.today())):
+            supervisor_user = User.objects.filter(pk=data["supervisor_id"]).first() if data.get("supervisor_id") else None
+            supervisor = professional_record(supervisor_user, require_mfa=False)
+            if outcome == "Conditionally approved" and (not supervisor or supervisor.user_id == application.user_id):
                 raise ValidationError("An active approved supervisor other than the applicant is required.")
             if outcome in {"Approved", "Conditionally approved"} and (not valid_until or valid_until <= date.today()):
                 raise ValidationError("Eligibility validity must be in the future.")
@@ -613,8 +628,8 @@ class AssignmentView(APIView):
     def post(self, request):
         require_writer(request.user, {HEAD})
         app = get_object_or_404(ProfessionalApplication, pk=request.data.get("professional_application"))
-        pear = app.eligibility_records.filter(status__in=["Approved", "Conditionally approved"]).order_by("-version").first()
-        if not pear or pear.valid_until and pear.valid_until < date.today():
+        pear = professional_record(app.user, require_mfa=False)
+        if not pear or pear.application_id != app.id:
             raise ValidationError("Professional must have active eligibility before assignment.")
         application = get_object_or_404(ManufacturingApplication, pk=request.data.get("application"))
         facility = str(request.data.get("facility_reference", "")).strip()
@@ -631,7 +646,7 @@ class AssignmentView(APIView):
             raise ValidationError("The assigned facility must be a register record for this application.")
         if app.stages.get("12", {}).get("conflict") == "Potential conflict declared":
             raise ValidationError("A declared conflict must be resolved before assignment.")
-        if app.status == "Conditionally approved" and (not pear.supervisor_id or not ProfessionalEligibilityRecord.objects.filter(user=pear.supervisor, status__in=["Approved", "Conditionally approved"]).exists()):
+        if app.status == "Conditionally approved" and not professional_record(pear.supervisor, require_mfa=False):
             raise ValidationError("An active supervisor is required for conditional approval.")
         if AssessmentAssignment.objects.filter(professional=pear, facility_reference=facility, status="Accepted").exists():
             raise ValidationError("Assignment already exists for this professional and facility.")

@@ -9,10 +9,10 @@ from accounts import totp
 from accounts.models import AuthenticatorDevice, User
 from manufacturing.models import (
     ComplianceAuditEvent, ManufacturingAppeal, ManufacturingApplication,
-    ManufacturingEligibilityRecord, MonitoringRecord, ProfessionalApplication,
+    ManufacturingEligibilityRecord, MonitoringRecord, ProfessionalAccessRequest, ProfessionalApplication,
     ProfessionalEligibilityRecord, ProfessionalInvitation, RegisterRecord,
 )
-from manufacturing.permissions import APPROVER, HEAD, INTAKE, MONITORING, current_role
+from manufacturing.permissions import APPEALS, APPROVER, HEAD, INTAKE, MONITORING, current_role
 from manufacturing_hub.models import InstitutionApplication, ManufacturingInstitution
 from organisations.models import Organisation, OrganisationType
 
@@ -390,3 +390,184 @@ class ManufacturingReviewFixTests(APITestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["status"], "Under review")
 
+    def access_request(self, email):
+        return ProfessionalAccessRequest.objects.create(
+            name="Returning Person", email=email, institution="Beldium",
+            classification="Beldium compliance personnel", role=INTAKE, discipline="Intake",
+            manufacturing_years=3, assessment_years=2, jurisdiction="Nigeria",
+            evidence_reference="EV-1", reason="Wants to join the desk.",
+        )
+
+    def test_access_request_can_be_approved_after_an_earlier_invitation_expired(self):
+        head = User.objects.create_user("access-head@example.com", "Password-2026!")
+        self.enable_mfa(head)
+        self.grant_role(head, HEAD)
+        expired = ProfessionalInvitation.objects.create(
+            code_hash="b" * 64, email="returning@example.com", name="Returning Person",
+            role=INTAKE, institution="Beldium", classification="Beldium compliance personnel",
+            jurisdiction="Nigeria", competency_scope="Intake",
+            expires_at=timezone.now() - timedelta(days=1), issuer=head,
+        )
+        row = self.access_request("Returning@example.com")
+        url = f"/api/v1/manufacturing/compliance/professional-access-requests/{row.id}/review/"
+        payload = {"outcome": "Approved for onboarding", "reason": "Experience confirmed."}
+
+        self.client.force_authenticate(self.applicant)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 403)
+
+        self.client.force_authenticate(head)
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["invitation_code"])
+        expired.refresh_from_db()
+        self.assertEqual(expired.status, "Expired")
+
+    def test_access_request_approval_is_refused_clearly_while_an_invitation_is_active(self):
+        head = User.objects.create_user("access-head-two@example.com", "Password-2026!")
+        self.enable_mfa(head)
+        self.grant_role(head, HEAD)
+        ProfessionalInvitation.objects.create(
+            code_hash="c" * 64, email="invited@example.com", name="Invited Person",
+            role=INTAKE, institution="Beldium", classification="Beldium compliance personnel",
+            jurisdiction="Nigeria", competency_scope="Intake", issuer=head,
+        )
+        row = self.access_request("invited@example.com")
+        self.client.force_authenticate(head)
+        response = self.client.post(
+            f"/api/v1/manufacturing/compliance/professional-access-requests/{row.id}/review/",
+            {"outcome": "Approved for onboarding", "reason": "Experience confirmed."}, format="json",
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "Pending preliminary review")
+
+    def test_appeal_without_a_named_decision_is_kept_from_people_who_took_part(self):
+        decider = User.objects.create_user("appeal-decider@example.com", "Password-2026!")
+        assessor = User.objects.create_user("appeal-assessor@example.com", "Password-2026!")
+        other = User.objects.create_user("appeal-other@example.com", "Password-2026!")
+        for user in (decider, assessor, other):
+            self.enable_mfa(user)
+            self.grant_role(user, APPEALS)
+        ManufacturingEligibilityRecord.objects.create(
+            application=self.application, status="Declined", rationale="Earlier decision", version=1,
+            decided_by=decider,
+        )
+        register = RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.ASSESSMENT, name="Corporate review",
+        )
+        ComplianceAuditEvent.objects.create(
+            actor=assessor, action="Manufacturing register outcome recorded",
+            record_reference=register.reference, new_status="Verified",
+        )
+        appeal = ManufacturingAppeal.objects.create(
+            application=self.application, grounds="Review requested.", submitted_by=self.applicant,
+        )
+        url = f"/api/v1/manufacturing/compliance/appeals/{appeal.id}/"
+        payload = {"outcome": "Deferred", "reason": "Independent reconsideration."}
+        for user in (decider, assessor):
+            self.client.force_authenticate(user)
+            response = self.client.post(url, payload, format="json")
+            self.assertEqual(response.status_code, 403, response.data)
+        self.client.force_authenticate(other)
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_professional_whose_approval_has_run_out_can_ask_for_renewal(self):
+        record = self.grant_role(self.applicant, "Corporate Verification Officer")
+        self.client.force_authenticate(self.applicant)
+        url = "/api/v1/manufacturing/compliance/professionals/me/renewal/"
+        still_valid = self.client.post(url, {}, format="json")
+        self.assertEqual(still_valid.status_code, 400, still_valid.data)
+
+        record.valid_until = timezone.localdate() - timedelta(days=1)
+        record.save(update_fields=["valid_until", "updated_at"])
+        response = self.client.post(url, {}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        audit = ComplianceAuditEvent.objects.get(action="Professional renewal requested")
+        self.assertEqual(audit.previous_status, "Expired")
+
+    def suspend(self, record):
+        """Add the newer record that a protective action leaves behind."""
+        return ProfessionalEligibilityRecord.objects.create(
+            application=record.application, user=record.user, role=record.role,
+            jurisdiction=record.jurisdiction, status="Suspended", valid_until=record.valid_until,
+            approver=self.staff, version=record.version + 1, rationale="Suspended for review.",
+        )
+
+    def test_suspended_person_cannot_be_chosen_as_supervisor(self):
+        senior = User.objects.create_user("supervisor-senior@example.com", "Password-2026!")
+        device = self.enable_mfa(senior)
+        self.grant_role(senior, APPROVER)
+        supervisor = User.objects.create_user("supervisor-mfg@example.com", "Password-2026!")
+        record = self.grant_role(supervisor, "Corporate Verification Officer")
+        suspended = self.suspend(record)
+        application = ProfessionalApplication.objects.create(
+            user=self.applicant, role="Corporate Verification Officer",
+            classification="Beldium compliance personnel", institution="Beldium", jurisdiction="Nigeria",
+            status="Awaiting independent approval", recommendation="Recommend conditional approval",
+            reviewer=self.staff,
+        )
+        url = f"/api/v1/manufacturing/compliance/professionals/{application.id}/"
+        payload = {
+            "action": "approve", "outcome": "Conditionally approved", "reason": "Supervised start.",
+            "authority": ["Corporate verification"], "jurisdiction": "Nigeria",
+            "valid_until": (timezone.localdate() + timedelta(days=30)).isoformat(),
+            "supervisor_id": str(supervisor.id),
+        }
+        self.client.force_authenticate(senior)
+        refused = self.client.post(url, {
+            **payload, "mfa_code": totp.code_at_step(device.secret, totp.current_step()),
+        }, format="json")
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertIn("supervisor", str(refused.data).lower())
+
+        suspended.delete()
+        accepted = self.client.post(url, {
+            **payload, "mfa_code": totp.code_at_step(device.secret, totp.current_step() + 1),
+        }, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+
+    def test_suspended_person_cannot_be_given_an_assignment(self):
+        head = User.objects.create_user("assignment-head@example.com", "Password-2026!")
+        self.enable_mfa(head)
+        self.grant_role(head, HEAD)
+        inspector = User.objects.create_user("assignment-inspector@example.com", "Password-2026!")
+        record = self.grant_role(inspector, "Industrial Facility Inspector")
+        professional = record.application
+        professional.process_scope, professional.material_scope = "Assembly", "Lithium"
+        professional.save(update_fields=["process_scope", "material_scope", "updated_at"])
+        facility = RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.FACILITY, name="Forge One",
+        )
+        suspended = self.suspend(record)
+        url = "/api/v1/manufacturing/compliance/assignments/"
+        payload = {
+            "professional_application": str(professional.id), "application": str(self.application.id),
+            "facility_reference": facility.reference, "jurisdiction": "Nigeria",
+            "process_scope": "Assembly", "material_scope": "Lithium", "conflict_checked": True,
+        }
+        self.client.force_authenticate(head)
+        refused = self.client.post(url, payload, format="json")
+        self.assertEqual(refused.status_code, 400, refused.data)
+
+        suspended.delete()
+        accepted = self.client.post(url, payload, format="json")
+        self.assertEqual(accepted.status_code, 201, accepted.data)
+
+    def test_conditionally_approved_officer_cannot_record_a_monitoring_outcome(self):
+        officer = User.objects.create_user("supervised-monitor@example.com", "Password-2026!")
+        self.enable_mfa(officer)
+        record = self.grant_role(officer, MONITORING)
+        record.status = "Conditionally approved"
+        record.save(update_fields=["status", "updated_at"])
+        row = MonitoringRecord.objects.create(
+            kind="monitoring", application=self.application, name="Site check",
+            scope="Plant one", finding="Control gap", status="Under review", created_by=self.staff,
+        )
+        self.client.force_authenticate(officer)
+        url = f"/api/v1/manufacturing/compliance/monitoring/{row.id}/"
+        self.assertEqual(self.client.get(url).status_code, 200)
+        response = self.client.patch(url, {"outcome": "Restricted", "reason": "Gap found."}, format="json")
+        self.assertEqual(response.status_code, 403, response.data)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "Under review")
