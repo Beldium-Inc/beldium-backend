@@ -10,7 +10,7 @@ from manufacturing.models import (
     ManufacturingEligibilityRecord, MonitoringRecord, ProfessionalAccessRequest, ProfessionalApplication,
     ProfessionalEligibilityRecord, ProfessionalInvitation, RegisterRecord,
 )
-from manufacturing.permissions import APPROVER, HEAD, INTAKE, MONITORING, current_role
+from manufacturing.permissions import APPEALS, APPROVER, HEAD, INTAKE, MONITORING, current_role
 
 
 class ManufacturingReviewFixTests(APITestCase):
@@ -330,3 +330,34 @@ class ManufacturingReviewFixTests(APITestCase):
         self.assertEqual(response.status_code, 400, response.data)
         row.refresh_from_db()
         self.assertEqual(row.status, "Pending preliminary review")
+
+    def test_appeal_without_a_named_decision_is_kept_from_people_who_took_part(self):
+        decider = User.objects.create_user("appeal-decider@example.com", "Password-2026!")
+        assessor = User.objects.create_user("appeal-assessor@example.com", "Password-2026!")
+        other = User.objects.create_user("appeal-other@example.com", "Password-2026!")
+        for user in (decider, assessor, other):
+            self.enable_mfa(user)
+            self.grant_role(user, APPEALS)
+        ManufacturingEligibilityRecord.objects.create(
+            application=self.application, status="Declined", rationale="Earlier decision", version=1,
+            decided_by=decider,
+        )
+        register = RegisterRecord.objects.create(
+            application=self.application, kind=RegisterRecord.Kind.ASSESSMENT, name="Corporate review",
+        )
+        ComplianceAuditEvent.objects.create(
+            actor=assessor, action="Manufacturing register outcome recorded",
+            record_reference=register.reference, new_status="Verified",
+        )
+        appeal = ManufacturingAppeal.objects.create(
+            application=self.application, grounds="Review requested.", submitted_by=self.applicant,
+        )
+        url = f"/api/v1/manufacturing/compliance/appeals/{appeal.id}/"
+        payload = {"outcome": "Deferred", "reason": "Independent reconsideration."}
+        for user in (decider, assessor):
+            self.client.force_authenticate(user)
+            response = self.client.post(url, payload, format="json")
+            self.assertEqual(response.status_code, 403, response.data)
+        self.client.force_authenticate(other)
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, 200, response.data)

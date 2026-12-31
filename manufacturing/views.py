@@ -435,17 +435,21 @@ class AppealView(APIView):
             raise PermissionDenied("Appeals authority required.")
         if row.status != "Under review":
             raise ValidationError("Only an appeal under review can receive an outcome.")
-        if row.decision_id:
-            participants = set(row.decision.decision_participants)
-            participants.add(str(row.decision.decided_by_id))
-            assessment_refs = RegisterRecord.objects.filter(application=row.application).values("reference")
-            from manufacturing.models import ComplianceAuditEvent
-            participants.update(str(value) for value in ComplianceAuditEvent.objects.filter(
-                action="Manufacturing register outcome recorded", record_reference__in=assessment_refs,
-                actor_id__isnull=False,
-            ).values_list("actor_id", flat=True))
-            if str(request.user.id) in participants:
-                raise PermissionDenied("Nobody who took part in the decision may decide its appeal.")
+        # An appeal that names no decision is about the application, so everyone
+        # who took part in any of its decisions is kept away from it.
+        decisions = [row.decision] if row.decision_id else list(row.application.eligibility_records.all())
+        participants = set()
+        for decision in decisions:
+            participants.update(decision.decision_participants)
+            participants.add(str(decision.decided_by_id))
+        assessment_refs = RegisterRecord.objects.filter(application=row.application).values("reference")
+        from manufacturing.models import ComplianceAuditEvent
+        participants.update(str(value) for value in ComplianceAuditEvent.objects.filter(
+            action="Manufacturing register outcome recorded", record_reference__in=assessment_refs,
+            actor_id__isnull=False,
+        ).values_list("actor_id", flat=True))
+        if str(request.user.id) in participants:
+            raise PermissionDenied("Nobody who took part in the decision may decide its appeal.")
         outcome = request.data.get("outcome")
         reason = str(request.data.get("reason", "")).strip()
         if outcome not in {"Deferred", "Referred for reassessment"} or not reason:
