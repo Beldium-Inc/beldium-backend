@@ -45,7 +45,7 @@ STAGE_FIELDS = [
     {"authority", "authorityScope", "supervision"},
 ]
 ALLOWED_OUTCOMES = {
-    "applications": {"Intake review", "Accepted", "Assessment assigned", "Assessment in progress", "Additional information required", "Awaiting independent approval", "Conditionally approved", "Restricted", "Deferred", "Declined", "Withdrawn"},
+    "applications": {"Intake review", "Accepted", "Assessment assigned", "Assessment in progress", "Additional information required", "Awaiting independent approval", "Withdrawn"},
     "assessments": {"Under review", "Verified", "Additional information required", "Restricted"},
     "evidence": {"Under review", "Authenticated", "Independently corroborated", "Additional information required", "Rejected", "Expired", "Superseded"},
     "facilities": {"Under review", "Verified", "Restricted"}, "equipment": {"Under review", "Verified", "Restricted"},
