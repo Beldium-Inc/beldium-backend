@@ -18,6 +18,8 @@ BRANDS = {
     "logistics": "Beldium Logistics Compliance",
     "marketplace": "Beldium Marketplace Compliance",
     "finance": "Beldium Finance Compliance",
+    "insurance": "Beldium Insurance Compliance",
+    "manufacturing": "Beldium Manufacturing Compliance",
 }
 OPERATOR_BRANDS = {
     "mining": "Beldium Mining", "logistics": "Beldium Logistics",
@@ -25,6 +27,8 @@ OPERATOR_BRANDS = {
     "processing": "Beldium Processing",
     "warehousing": "Beldium Warehousing",
     "marketplace": "Beldium Marketplace",
+    "insurance": "Beldium Insurance",
+    "manufacturing": "Beldium Manufacturing",
 }
 # Used when no sector is known yet, for example a verification code sent
 # before the person has chosen or joined anything. Never guesses a sector.
@@ -55,11 +59,13 @@ def sector_for_user(user):
 def brand_for_user(user):
     from organisations.models import OrganisationType
 
-    sector = sector_for_user(user)
+    sector = "manufacturing" if getattr(user, "portal", "") == "manufacturing" else sector_for_user(user)
     operator_types = {
         OrganisationType.MINING_COMPANY, OrganisationType.LOGISTICS_COMPANY,
         OrganisationType.PROCESSING_COMPANY, OrganisationType.WAREHOUSE_OPERATOR,
         OrganisationType.EXPORTER, OrganisationType.MARKET_PARTICIPANT,
+        OrganisationType.INSURANCE_INSTITUTION,
+        OrganisationType.MANUFACTURING_INSTITUTION,
     }
     if getattr(user, "portal", "") in {"miner", "logistics"}:
         return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
@@ -74,6 +80,7 @@ def brand_for_organisation(organisation, sector):
     if organisation and organisation.organisation_type in {
         OrganisationType.EXPORTER, OrganisationType.PROCESSING_COMPANY,
         OrganisationType.WAREHOUSE_OPERATOR, OrganisationType.LOGISTICS_COMPANY,
+        OrganisationType.MANUFACTURING_INSTITUTION,
     }:
         return OPERATOR_BRANDS.get(sector, NEUTRAL_BRAND)
     return brand_for_sector(sector)
@@ -86,6 +93,7 @@ def portal_url_for_organisation(organisation, sector):
         OrganisationType.EXPORTER: getattr(settings, "EXPORT_PORTAL_URL", ""),
         OrganisationType.PROCESSING_COMPANY: getattr(settings, "PROCESSING_PORTAL_URL", ""),
         OrganisationType.WAREHOUSE_OPERATOR: getattr(settings, "WAREHOUSING_PORTAL_URL", ""),
+        OrganisationType.MANUFACTURING_INSTITUTION: getattr(settings, "MANUFACTURING_PORTAL_URL", ""),
     }
     if organisation and organisation.organisation_type in operator_urls:
         return operator_urls[organisation.organisation_type] or sector_portal_url(sector)
@@ -98,6 +106,10 @@ def sector_portal_url(sector):
         return settings.QUALITY_PORTAL_URL
     if sector == "finance" and getattr(settings, "FINANCE_PORTAL_URL", ""):
         return settings.FINANCE_PORTAL_URL
+    if sector == "insurance" and getattr(settings, "INSURANCE_PORTAL_URL", ""):
+        return settings.INSURANCE_PORTAL_URL
+    if sector == "manufacturing" and getattr(settings, "MANUFACTURING_PORTAL_URL", ""):
+        return settings.MANUFACTURING_PORTAL_URL
     return settings.FRONTEND_URL
 
 

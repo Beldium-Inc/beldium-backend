@@ -28,6 +28,7 @@ _SIGNATURES = [
     (b"%PDF-", "application/pdf"),
     (b"\x89PNG\r\n\x1a\n", "image/png"),
     (b"\xff\xd8\xff", "image/jpeg"),
+    (b"RIFF", "image/webp"),
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "application/x-ole-storage"),  # old Word and Excel
     (b"PK\x03\x04", "application/zip"),  # also docx and xlsx, told apart below
     (b"MZ", "application/x-msdownload"),  # Windows programs
@@ -40,6 +41,8 @@ EXECUTABLE_TYPES = {"application/x-msdownload", "application/x-executable"}
 def _sniff(head, tail_names):
     for magic, kind in _SIGNATURES:
         if head.startswith(magic):
+            if kind == "image/webp" and (len(head) < 12 or head[8:12] != b"WEBP"):
+                continue
             if kind == "application/zip":
                 if b"word/" in tail_names:
                     return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

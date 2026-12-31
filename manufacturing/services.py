@@ -1,0 +1,201 @@
+from datetime import date
+import hashlib
+import hmac
+import json
+import uuid
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied, ValidationError
+
+from manufacturing.models import (
+    ASSESSMENT_AREAS, COMPLIANCE_ROLES, ComplianceAuditEvent,
+    ManufacturingIntegrationEvent, ManufacturingNotification,
+    ProfessionalApplication, RegisterRecord,
+)
+from manufacturing.permissions import (
+    APPROVER, CAPACITY, HEAD, INTAKE, MONITORING, NO_WRITE, ROLE_AREAS,
+    current_role, professional_record,
+)
+
+REVIEW_GATES = {
+    "Identity", "Appointment", "Qualifications and licences", "Industrial and inspection experience",
+    "Technical, process and material competency", "Jurisdiction", "Independence and confidentiality",
+    "Delegated authority",
+}
+STAGE_FIELDS = [
+    {"legalName", "nationality", "residence", "contact", "identityEvidence"},
+    {"institution", "appointmentType", "designation", "appointmentDate", "appointmentEvidence", "appointmentScope"},
+    {"role", "classification", "category", "discipline"},
+    {"qualification", "academicDiscipline", "awardingInstitution", "qualificationDate", "qualificationEvidence"},
+    {"registration", "registrationBody", "registrationJurisdiction", "registrationExpiry", "cpd", "registrationEvidence"},
+    {"years", "employment", "manufacturingClass", "industrialExperience", "projectRef"},
+    {"assessmentYears", "inspectionCategory", "inspectionExperience", "reportRef"},
+    {"engineeringDiscipline", "technicalScope", "equipmentCompetency", "technicalLimitations", "technicalEvidence"},
+    {"process", "material", "product", "processLimits", "processEvidence"},
+    {"methodology", "verificationMethod", "standards", "methodEvidence"},
+    {"jurisdiction", "regulatoryFamiliarity", "crossBorder", "jurisdictionEvidence"},
+    {"cv", "qualificationDoc", "specialistDoc", "appointmentDoc"},
+    {"conflict", "relationships", "independence"},
+    {"confidentiality", "conduct", "conductNotes"},
+    {"authority", "authorityScope", "supervision"},
+]
+ALLOWED_OUTCOMES = {
+    "applications": {"Intake review", "Accepted", "Assessment assigned", "Assessment in progress", "Additional information required", "Awaiting independent approval", "Withdrawn"},
+    "assessments": {"Under review", "Verified", "Additional information required", "Restricted"},
+    "evidence": {"Under review", "Authenticated", "Independently corroborated", "Additional information required", "Rejected", "Expired", "Superseded"},
+    "facilities": {"Under review", "Verified", "Restricted"}, "equipment": {"Under review", "Verified", "Restricted"},
+    "lines": {"Under review", "Verified", "Restricted"}, "capabilities": {"Under review", "Verified", "Restricted"},
+    "personnel": {"Under review", "Verified", "Restricted"}, "monitoring": {"Under review", "Restricted", "Scheduled", "Reassessment required", "Expiring"},
+    "corrective": {"Open", "Remediation submitted", "Under review", "Closed"},
+    "appeals": {"Under review", "Deferred", "Referred for reassessment"},
+}
+
+
+@transaction.atomic
+def audit_action(actor, action, reference, previous="", new="", reason="", details=None):
+    role = current_role(actor) if actor else ""
+    entry = ComplianceAuditEvent.objects.create(
+        actor=actor, role=role, action=action, record_reference=str(reference),
+        previous_status=str(previous or ""), new_status=str(new or ""), reason=reason or "",
+        details=details or {},
+    )
+    ManufacturingIntegrationEvent.objects.create(
+        event_type=action, record_reference=str(reference), record_version=(details or {}).get("version", 1),
+        correlation_reference=(details or {}).get("correlation_reference", ""),
+        payload={"actor": str(actor.pk) if actor else None, "role": role, "previous": previous, "new": new, "reason": reason or "", **(details or {})},
+    )
+    return entry
+
+
+def publish_hub_event(event_type, application, actor, payload, *, correlation_reference=""):
+    """Persist a signed event for the Manufacturing Hub integration outbox."""
+    from manufacturing.models import ManufacturingIntegrationEvent
+
+    if not application.organisation_id:
+        return None
+    event_id = uuid.uuid4()
+    idempotency_key = f"{event_type}:{application.reference}:{application.version}:{event_id}"
+    envelope = {
+        "eventId": str(event_id),
+        "schemaVersion": 1,
+        "source": "manufacturing-compliance",
+        "institution": str(application.organisation_id),
+        "actor": str(actor.pk) if actor else "manufacturing-compliance",
+        "time": timezone.now().isoformat(),
+        "idempotencyKey": idempotency_key,
+        "record": application.reference,
+        "payload": payload,
+    }
+    encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode()
+    secret = getattr(settings, "MANUFACTURING_INTEGRATION_SECRET", settings.SECRET_KEY).encode()
+    signature = "sha256=" + hmac.new(secret, encoded, hashlib.sha256).hexdigest()
+    return ManufacturingIntegrationEvent.objects.create(
+        event_id=event_id, event_type=event_type, source="manufacturing-compliance",
+        record_reference=str(payload.get("record", application.reference)),
+        record_version=application.version, correlation_reference=correlation_reference,
+        payload=envelope, signature=signature,
+    )
+
+
+def require_active_role(user, allowed):
+    role_record = professional_record(user)
+    role = role_record.role if role_record else ""
+    if role not in set(allowed):
+        raise PermissionDenied("Active manufacturing professional authority is required.")
+    if role_record.status == "Conditionally approved" and any("outcome" in str(x).lower() for x in allowed):
+        raise PermissionDenied("Supervised professionals may read their scope but cannot record outcomes.")
+    return role, role_record
+
+
+def validate_stage(application, index, fields):
+    if not isinstance(index, int) or index < 0 or index >= len(STAGE_FIELDS):
+        raise ValidationError({"stage": "Choose a professional application stage from 1 to 15."})
+    required = STAGE_FIELDS[index]
+    missing = [key for key in sorted(required) if key not in fields or fields[key] in (None, "")]
+    if missing:
+        raise ValidationError({"fields": {key: "This field is required." for key in missing}})
+    for key in ("years", "assessmentYears"):
+        if key in fields:
+            try:
+                number = float(fields[key])
+            except (TypeError, ValueError):
+                raise ValidationError({"fields": {key: "Enter a number of zero or more."}})
+            if number < 0:
+                raise ValidationError({"fields": {key: "Enter a number of zero or more."}})
+    if index == 2 and (fields["role"] != application.role or fields["classification"] != application.classification):
+        raise ValidationError({"fields": "Role and classification come from the invitation or entitlement request."})
+    if index == 12 and fields.get("independence") not in (True, "true", "True", "1", 1):
+        raise ValidationError({"fields": {"independence": "The independence declaration is required."}})
+    if index == 13 and any(fields.get(key) not in (True, "true", "True", "1", 1) for key in ("confidentiality", "conduct")):
+        raise ValidationError({"fields": "Both declarations are required."})
+    if index == 14 and fields.get("authority") not in {
+        "Assessment recommendation only", "Intake and documentation", "Facility inspection", "Equipment assessment",
+        "Technical competency assessment", "Capacity assessment", "Quality assessment", "Monitoring and corrective actions",
+        "Read-only audit", "Independent eligibility approval",
+    }:
+        raise ValidationError({"fields": {"authority": "Choose a recognised delegated authority."}})
+
+
+def application_record_visible(user, application):
+    from manufacturing.permissions import application_visible
+    if not application_visible(user, application):
+        from rest_framework.exceptions import NotFound
+        raise NotFound()
+
+
+def outcome_refusal(role, record, outcome):
+    if role == "Senior Manufacturing Compliance Approver":
+        return "The Senior Approver has read-only register access; independent outcome recording is handled on the eligibility decision."
+    if role in NO_WRITE:
+        return "Your role does not have assessment write authority."
+    if record.kind == RegisterRecord.Kind.ASSESSMENT and role != HEAD and record.owning_role != role:
+        return "This assessment requires the assigned specialist role."
+    if record.kind == RegisterRecord.Kind.FACILITY and record.status == "Restricted" and outcome == "Verified":
+        return "Restricted scope requires separate independent reassessment and reinstatement."
+    if record.kind in (RegisterRecord.Kind.LINE, RegisterRecord.Kind.EQUIPMENT) and record.status == "Restricted" and outcome == "Verified":
+        return "Restricted scope requires separate independent reassessment and reinstatement."
+    if record.kind == RegisterRecord.Kind.CORRECTIVE and outcome == "Closed" and (record.status != "Under review" or role != MONITORING):
+        return "Independent monitoring officer review required before closure."
+    allowed = ALLOWED_OUTCOMES.get(record.kind, set())
+    if outcome not in allowed:
+        return "This outcome is not available for this register."
+    return ""
+
+
+def capacity_faults(values):
+    try:
+        installed, demonstrated, effective, shared, committed, reserved, output = [float(values[k]) for k in ("installed", "demonstrated", "effective", "shared", "committed", "reserved", "output")]
+    except (KeyError, TypeError, ValueError):
+        return ["Every capacity figure must be a number of zero or more."]
+    if min(installed, demonstrated, effective, shared, committed, reserved, output) < 0:
+        return ["Every capacity figure must be a number of zero or more."]
+    if effective > installed or effective > demonstrated or effective > shared or committed + reserved > effective:
+        return ["Capacity cannot exceed evidence or shared constraints; commitments cannot exceed effective capacity."]
+    return []
+
+
+def readiness_faults(application, values):
+    faults = []
+    latest = application.eligibility_records.order_by("-version").first()
+    if not latest or latest.status in {"Restricted", "Declined", "Deferred"}:
+        faults.append("No active manufacturing eligibility record")
+    facility = RegisterRecord.objects.filter(application=application, kind="facilities", reference=values.get("facility"), status="Verified").first()
+    if not facility or values.get("line") and not RegisterRecord.objects.filter(application=application, kind="lines", reference=values.get("line"), status="Verified").exists():
+        faults.append("Facility or line is restricted")
+    if not RegisterRecord.objects.filter(application=application, kind="capabilities", status="Verified", data__material=values.get("material")).exists():
+        faults.append("Input material is incompatible")
+    try:
+        quantity = float(values.get("quantity", 0))
+    except (TypeError, ValueError):
+        quantity = 0
+    capacity = getattr(facility, "capacity_assessment", None) if facility else None
+    if quantity <= 0 or not capacity or quantity > float(capacity.available_input):
+        faults.append("Requested capacity exceeds availability")
+    if values.get("authority") != "Verified commercial representative":
+        faults.append("Professional lacks commercial authority")
+    for key, label in (("quality", "Independent quality evidence outstanding"), ("finance", "Independent finance evidence outstanding"), ("insurance", "Independent insurance evidence outstanding")):
+        if values.get(key) is not True:
+            faults.append(label)
+    return faults

@@ -10,7 +10,8 @@
         "https://export.beldium.com",
         "https://processing.beldium.com",
         "https://warehousing.beldium.com",
-        "https://warehouse.beldium.com"
+        "https://warehouse.beldium.com",
+        "https://insurance.beldium.com"
       ],
       "AllowedMethods": [
         "POST"

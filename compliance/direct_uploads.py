@@ -50,6 +50,7 @@ SNIFFED_TYPES = {
     "application/pdf": {"application/pdf"},
     "image/png": {"image/png"},
     "image/jpeg": {"image/jpeg"},
+    "image/webp": {"image/webp"},
     "application/msword": {"application/x-ole-storage"},
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -164,6 +165,14 @@ def clean_expired_uploads(now=None):
     )
     removed = 0
     for pending in stale.iterator():
+        delete_quietly(pending.key)
+        pending.delete()
+        removed += 1
+    from finance.models import PendingFinanceEvidenceUpload
+    stale_finance = PendingFinanceEvidenceUpload.objects.filter(
+        completed_at__isnull=True, created_at__lt=now - PENDING_LIFETIME,
+    )
+    for pending in stale_finance.iterator():
         delete_quietly(pending.key)
         pending.delete()
         removed += 1

@@ -26,6 +26,727 @@ from django.utils import timezone
 from common.models import TimeStampedModel
 
 
+class FinanceInstitutionClassification(models.TextChoices):
+    COMMERCIAL_BANK = "Commercial bank", "Commercial bank"
+    MERCHANT_BANK = "Merchant bank", "Merchant bank"
+    DEVELOPMENT_FINANCE = "Development finance institution", "Development finance institution"
+    MULTILATERAL_BANK = "Multilateral development bank", "Multilateral development bank"
+    REGIONAL_BANK = "Regional development bank", "Regional development bank"
+    EXPORT_CREDIT = "Export credit agency", "Export credit agency"
+    TRADE_FINANCE = "Trade finance institution", "Trade finance institution"
+    INVESTMENT_BANK = "Investment bank", "Investment bank"
+    ASSET_MANAGER = "Asset management company", "Asset management company"
+    PRIVATE_EQUITY = "Private equity fund", "Private equity fund"
+    PRIVATE_CREDIT = "Private credit fund", "Private credit fund"
+    VENTURE_CAPITAL = "Venture capital fund", "Venture capital fund"
+    INFRASTRUCTURE = "Infrastructure fund", "Infrastructure fund"
+    COMMODITY_FINANCE = "Commodity financing institution", "Commodity financing institution"
+    NON_BANK = "Non-bank financial institution", "Non-bank financial institution"
+    MICROFINANCE = "Microfinance institution", "Microfinance institution"
+    COOPERATIVE = "Cooperative financial institution", "Cooperative financial institution"
+    SOVEREIGN_WEALTH = "Sovereign wealth fund", "Sovereign wealth fund"
+    FAMILY_OFFICE = "Family office", "Family office"
+    GUARANTEE = "Guarantee institution", "Guarantee institution"
+    ELIGIBLE_INVESTOR = "Eligible institutional investor", "Eligible institutional investor"
+    OTHER_ELIGIBLE = "Other legally eligible financing organisation", "Other legally eligible financing organisation"
+    INSURANCE_COMPANY = "Insurance company", "Insurance company"
+    ESCROW_PROVIDER = "Escrow provider", "Escrow provider"
+
+
+class FinanceInstitutionStatus(models.TextChoices):
+    DRAFT = "Draft", "Draft"
+    SUBMITTED = "Submitted", "Submitted"
+    PRELIMINARY = "Under preliminary review", "Under preliminary review"
+    DETAILED = "Under detailed assessment", "Under detailed assessment"
+    INFORMATION_REQUIRED = "Additional information required", "Additional information required"
+    CONDITIONAL = "Conditionally approved", "Conditionally approved"
+    VERIFIED = "Fully verified", "Fully verified"
+    RESTRICTED = "Restricted", "Restricted"
+    SUSPENDED = "Suspended", "Suspended"
+    REJECTED = "Rejected", "Rejected"
+    WITHDRAWN = "Withdrawn", "Withdrawn"
+    RENEWAL = "Renewal required", "Renewal required"
+
+
+class FinanceInstitution(TimeStampedModel):
+    """Verified finance-sector profile for an institution organisation."""
+    organisation = models.OneToOneField(
+        "organisations.Organisation", on_delete=models.PROTECT, related_name="finance_profile",
+    )
+    classification = models.CharField(max_length=80, choices=FinanceInstitutionClassification.choices)
+    status = models.CharField(
+        max_length=40, choices=FinanceInstitutionStatus.choices,
+        default=FinanceInstitutionStatus.DRAFT, db_index=True,
+    )
+    declared_capital = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    approved_capital = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+
+    def __str__(self):
+        return f"{self.organisation.name} ({self.classification})"
+
+
+class FinanceInstitutionApplication(TimeStampedModel):
+    """Step-saved application for one finance institution, owned by its applicant."""
+    applicant = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_institution_applications",
+    )
+    institution = models.OneToOneField(
+        FinanceInstitution, on_delete=models.PROTECT, null=True, blank=True, related_name="application",
+    )
+    reference = models.CharField(max_length=32, unique=True, null=True, blank=True, editable=False)
+    data = models.JSONField(default=dict, blank=True)
+    completed_steps = models.JSONField(default=list, blank=True)
+    current_step = models.PositiveSmallIntegerField(default=0)
+    status = models.CharField(
+        max_length=40, choices=FinanceInstitutionStatus.choices,
+        default=FinanceInstitutionStatus.DRAFT, db_index=True,
+    )
+    submitted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["applicant"], name="unique_finance_application_applicant")]
+
+class FinanceInstitutionRole(models.TextChoices):
+    ADMIN = "Institutional administrator", "Institutional administrator"
+    EXECUTIVE = "Executive representative", "Executive representative"
+    RELATIONSHIP = "Relationship manager", "Relationship manager"
+    CREDIT = "Credit analyst", "Credit analyst"
+    RISK = "Risk officer", "Risk officer"
+    LEGAL = "Legal officer", "Legal officer"
+    COMPLIANCE = "Institutional compliance officer", "Institutional compliance officer"
+    COMMITTEE = "Committee member", "Committee member"
+    CHAIR = "Committee chairperson", "Committee chairperson"
+    FACILITY = "Facility manager", "Facility manager"
+    TREASURY = "Treasury officer", "Treasury officer"
+    DISBURSEMENT = "Disbursement officer", "Disbursement officer"
+    PORTFOLIO = "Portfolio manager", "Portfolio manager"
+    SETTLEMENT = "Settlement and reconciliation officer", "Settlement and reconciliation officer"
+    AUDITOR = "Internal auditor", "Internal auditor"
+    OBSERVER = "Read-only observer", "Read-only observer"
+
+
+class FinanceInstitutionMember(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        APPROVED = "Approved", "Approved"
+        REJECTED = "Rejected", "Rejected"
+        SUSPENDED = "Suspended", "Suspended"
+
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.CASCADE, related_name="members")
+    membership = models.OneToOneField(
+        "organisations.OrganisationMembership", on_delete=models.CASCADE, related_name="finance_membership",
+    )
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="finance_institution_memberships")
+    role = models.CharField(max_length=60, choices=FinanceInstitutionRole.choices)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    authority_limit = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    authority_currency = models.CharField(max_length=3, default="USD")
+    authority_expires_at = models.DateTimeField(null=True, blank=True)
+    appointment_evidence = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["user"], name="unique_finance_institution_member_user")]
+
+
+class FinanceInstitutionInvitation(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        ACCEPTED = "Accepted", "Accepted"
+        REVOKED = "Revoked", "Revoked"
+        EXPIRED = "Expired", "Expired"
+
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.CASCADE, related_name="invitations")
+    email = models.EmailField()
+    role = models.CharField(max_length=60, choices=FinanceInstitutionRole.choices)
+    token_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    invited_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_invitations_sent")
+    accepted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finance_invitations_accepted")
+
+
+class FinanceMembershipRequest(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        APPROVED = "Approved", "Approved"
+        REJECTED = "Rejected", "Rejected"
+
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.CASCADE, related_name="membership_requests")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_membership_requests")
+    role = models.CharField(max_length=60, choices=FinanceInstitutionRole.choices)
+    position = models.CharField(max_length=120)
+    department = models.CharField(max_length=120, blank=True)
+    appointment_relationship = models.CharField(max_length=120)
+    qualifications = models.TextField()
+    appointment_evidence = models.TextField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    decided_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finance_membership_decisions")
+    decision_reason = models.TextField(blank=True)
+
+
+class FinanceAuthorityProposal(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        APPROVED = "Approved", "Approved"
+        REJECTED = "Rejected", "Rejected"
+
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.CASCADE, related_name="authority_proposals")
+    recipient = models.ForeignKey(FinanceInstitutionMember, on_delete=models.PROTECT, related_name="authority_proposals")
+    proposed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_authority_proposals")
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    expires_at = models.DateTimeField()
+    reason = models.TextField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    decided_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finance_authority_decisions")
+    decision_reason = models.TextField(blank=True)
+
+
+class FinanceEvidenceStatus(models.TextChoices):
+    MISSING = "Missing", "Missing"
+    SUBMITTED = "Submitted", "Submitted"
+    UNDER_REVIEW = "Under review", "Under review"
+    VERIFIED = "Verified", "Verified"
+    REJECTED = "Rejected", "Rejected"
+    EXPIRED = "Expired", "Expired"
+    REPLACEMENT_REQUIRED = "Replacement required", "Replacement required"
+    NOT_APPLICABLE = "Not applicable", "Not applicable"
+
+
+class FinanceEvidenceDocument(TimeStampedModel):
+    """Immutable uploaded version; the largest version number is current."""
+    application = models.ForeignKey(
+        FinanceInstitutionApplication, on_delete=models.CASCADE, related_name="evidence_documents",
+    )
+    requirement_id = models.CharField(max_length=120, db_index=True)
+    version = models.PositiveIntegerField()
+    name = models.CharField(max_length=200)
+    issuer = models.CharField(max_length=200, blank=True)
+    reference = models.CharField(max_length=200, blank=True)
+    issue_date = models.DateField(null=True, blank=True)
+    expiry_date = models.DateField(null=True, blank=True)
+    applicability = models.CharField(max_length=30, default="applicable")
+    notes = models.TextField(blank=True)
+    file = models.FileField(upload_to="finance/evidence/%Y/%m/")
+    file_size = models.PositiveIntegerField()
+    mime_type = models.CharField(max_length=120)
+    sha256 = models.CharField(max_length=64)
+    storage_key = models.CharField(max_length=255, blank=True)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    uploaded_at = models.DateTimeField(default=timezone.now)
+    status = models.CharField(
+        max_length=30, choices=FinanceEvidenceStatus.choices,
+        default=FinanceEvidenceStatus.SUBMITTED, db_index=True,
+    )
+
+    class Meta:
+        ordering = ["requirement_id", "-version"]
+        constraints = [models.UniqueConstraint(
+            fields=["application", "requirement_id", "version"], name="unique_finance_evidence_version",
+        )]
+
+
+class FinanceComplianceCase(TimeStampedModel):
+    """Compliance desk case opened once when an institution submits."""
+    application = models.OneToOneField(
+        FinanceInstitutionApplication, on_delete=models.PROTECT, related_name="compliance_case",
+    )
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.PROTECT, related_name="compliance_cases")
+    name = models.CharField(max_length=255)
+    kind = models.CharField(max_length=20, default="Institution")
+    classification = models.CharField(max_length=80, choices=FinanceInstitutionClassification.choices)
+    jurisdiction = models.CharField(max_length=100)
+    proposed_mandate = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=40, choices=FinanceInstitutionStatus.choices, db_index=True)
+    risk = models.CharField(max_length=30, default="Assessment incomplete")
+    assigned_officer = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finance_assigned_cases",
+    )
+    submitted_at = models.DateTimeField()
+    deadline = models.DateField()
+    financial_capacity = models.JSONField(default=dict, blank=True)
+    evidence_list = models.JSONField(default=list, blank=True)
+    assessments = models.JSONField(default=list, blank=True)
+    conditions = models.JSONField(default=list, blank=True)
+    requests = models.JSONField(default=list, blank=True)
+    eligibility_records = models.JSONField(default=list, blank=True)
+    monitoring_events = models.JSONField(default=list, blank=True)
+    audit = models.JSONField(default=list, blank=True)
+    recused_people = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["-submitted_at"]
+
+
+class PendingFinanceEvidenceUpload(TimeStampedModel):
+    application = models.ForeignKey(FinanceInstitutionApplication, on_delete=models.CASCADE, related_name="pending_evidence_uploads")
+    requirement_id = models.CharField(max_length=120)
+    metadata = models.JSONField(default=dict, blank=True)
+    key = models.CharField(max_length=100, unique=True)
+    original_name = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=120)
+    size = models.PositiveIntegerField()
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")
+    expires_at = models.DateTimeField()
+    completed_at = models.DateTimeField(null=True, blank=True)
+    document = models.ForeignKey(FinanceEvidenceDocument, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+
+    class Meta:
+        indexes = [models.Index(fields=["completed_at", "expires_at"])]
+
+
+class FinanceReviewerRole(models.TextChoices):
+    HEAD = "Head of Finance Compliance", "Head of Finance Compliance"
+    INTAKE = "Compliance Intake Officer", "Compliance Intake Officer"
+    REGULATORY = "Regulatory Compliance Officer", "Regulatory Compliance Officer"
+    DUE_DILIGENCE = "Financial Due Diligence Analyst", "Financial Due Diligence Analyst"
+    LEGAL = "Legal Counsel", "Legal Counsel"
+    CRIME = "Financial Crime Compliance Specialist", "Financial Crime Compliance Specialist"
+    RISK = "Institutional Risk Analyst", "Institutional Risk Analyst"
+    COMPETENCY = "Professional Competency Assessor", "Professional Competency Assessor"
+    ENVIRONMENT = "Environmental and Social Risk Specialist", "Environmental and Social Risk Specialist"
+    DOCUMENT = "Document Verification Officer", "Document Verification Officer"
+    SENIOR = "Senior Compliance Approver", "Senior Compliance Approver"
+    MONITORING = "Compliance Monitoring Officer", "Compliance Monitoring Officer"
+    AUDITOR = "Compliance Auditor", "Compliance Auditor"
+    EXTERNAL = "Authorised External Specialist", "Authorised External Specialist"
+
+
+class FinanceReviewerAppointment(TimeStampedModel):
+    class Authority(models.TextChoices):
+        READ = "Read only", "Read only"
+        REVIEW = "Assigned review", "Assigned review"
+        DECIDE = "Final decision", "Final decision"
+
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        APPROVED = "Approved", "Approved"
+        REJECTED = "Rejected", "Rejected"
+        EXPIRED = "Expired", "Expired"
+        REVOKED = "Revoked", "Revoked"
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_reviewer_appointments")
+    job_title = models.CharField(max_length=120)
+    role = models.CharField(max_length=60, choices=FinanceReviewerRole.choices)
+    scope_all_cases = models.BooleanField(default=False)
+    case_ids = models.JSONField(default=list, blank=True)
+    authority = models.CharField(max_length=30, choices=Authority.choices, default=Authority.READ)
+    ends_at = models.DateTimeField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    appointed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_appointments_made")
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="finance_appointments_approved")
+
+
+class FinanceCaseConflict(TimeStampedModel):
+    case = models.ForeignKey(FinanceComplianceCase, on_delete=models.CASCADE, related_name="conflicts")
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_case_conflicts")
+    reason = models.TextField()
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="resolved_finance_conflicts")
+
+
+class FinanceCaseEvidenceReview(TimeStampedModel):
+    class Outcome(models.TextChoices):
+        UNDER_REVIEW = "Under review", "Under review"
+        VERIFIED = "Verified", "Verified"
+        REJECTED = "Rejected", "Rejected"
+        EXPIRED = "Expired", "Expired"
+        REPLACEMENT = "Replacement required", "Replacement required"
+        NOT_APPLICABLE = "Not applicable", "Not applicable"
+
+    case = models.ForeignKey(FinanceComplianceCase, on_delete=models.CASCADE, related_name="evidence_reviews")
+    document = models.ForeignKey(FinanceEvidenceDocument, on_delete=models.PROTECT, related_name="reviews")
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_evidence_reviews")
+    outcome = models.CharField(max_length=30, choices=Outcome.choices)
+    rationale = models.TextField()
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class FinanceCaseAssessment(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        COMPLETE = "Complete", "Complete"
+
+    case = models.ForeignKey(FinanceComplianceCase, on_delete=models.CASCADE, related_name="assessment_records")
+    category = models.CharField(max_length=100)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_assessment_records")
+    status = models.CharField(max_length=30, choices=Status.choices, default=Status.PENDING)
+    finding = models.TextField(blank=True)
+    score = models.PositiveSmallIntegerField(null=True, blank=True)
+    risk = models.CharField(max_length=30, default="Assessment incomplete")
+    evidence = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["case", "category"], name="unique_finance_case_assessment")]
+
+
+class FinanceCaseRequest(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        RESPONDED = "Responded", "Responded"
+        ACCEPTED = "Accepted", "Accepted"
+        REOPENED = "Reopened", "Reopened"
+        RESOLVED = "Resolved", "Resolved"
+
+    case = models.ForeignKey(FinanceComplianceCase, on_delete=models.CASCADE, related_name="request_records")
+    subject = models.CharField(max_length=200)
+    detail = models.TextField()
+    deadline = models.DateField(null=True, blank=True)
+    sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_requests_sent")
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_requests_received")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    response = models.TextField(blank=True)
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="finance_requests_resolved")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+
+class FinanceCaseCondition(TimeStampedModel):
+    case = models.ForeignKey(FinanceComplianceCase, on_delete=models.CASCADE, related_name="condition_records")
+    detail = models.TextField()
+    deadline = models.DateField(null=True, blank=True)
+    response = models.TextField(blank=True)
+    answered_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finance_conditions_answered")
+    answered_at = models.DateTimeField(null=True, blank=True)
+    resolved = models.BooleanField(default=False)
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finance_conditions_resolved")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+
+class FinanceEligibilityRecord(TimeStampedModel):
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.PROTECT, related_name="eligibility_records")
+    case = models.ForeignKey(FinanceComplianceCase, on_delete=models.PROTECT, related_name="eligibility_versions")
+    version = models.PositiveIntegerField()
+    status = models.CharField(max_length=40, choices=FinanceInstitutionStatus.choices)
+    approved_capital = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    approved_products = models.JSONField(default=list, blank=True)
+    conditions = models.JSONField(default=list, blank=True)
+    restrictions = models.JSONField(default=list, blank=True)
+    effective_at = models.DateTimeField()
+    expires_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["institution", "version"], name="unique_finance_eligibility_version")]
+
+
+class FinanceProduct(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "Draft", "Draft"
+        PENDING_REVIEW = "Pending review", "Pending review"
+        ACTIVE = "Active", "Active"
+        REJECTED = "Rejected", "Rejected"
+        RETIRED = "Retired", "Retired"
+
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.CASCADE, related_name="products")
+    name = models.CharField(max_length=160)
+    instrument = models.CharField(max_length=80)
+    minimum_usd = models.DecimalField(max_digits=18, decimal_places=2)
+    maximum_usd = models.DecimalField(max_digits=18, decimal_places=2)
+    maximum_tenor_days = models.PositiveIntegerField()
+    annual_pricing_percent = models.DecimalField(max_digits=8, decimal_places=4)
+    fee_percent = models.DecimalField(max_digits=8, decimal_places=4)
+    eligible_minerals = models.JSONField(default=list, blank=True)
+    eligible_jurisdictions = models.JSONField(default=list, blank=True)
+    collateral_required = models.BooleanField(default=False)
+    insurance_required = models.BooleanField(default=False)
+    binding_commitment_required = models.BooleanField(default=False)
+    delegated_authority_usd = models.DecimalField(max_digits=18, decimal_places=2)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    version = models.PositiveIntegerField(default=1)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_products_created")
+
+
+class FinanceTransaction(TimeStampedModel):
+    class Status(models.TextChoices):
+        OPPORTUNITY = "Opportunity", "Opportunity"
+        ASSESSMENT = "Assessment", "Assessment"
+        DECISION = "Decision", "Decision"
+        EXECUTION = "Execution", "Execution"
+        SETTLEMENT = "Settlement", "Settlement"
+        COMPLETED = "Completed", "Completed"
+        EXCEPTION = "Exception", "Exception"
+
+    reference = models.CharField(max_length=50, unique=True)
+    mineral = models.CharField(max_length=120)
+    country = models.CharField(max_length=100)
+    buyer = models.CharField(max_length=255, blank=True)
+    quantity_tonnes = models.DecimalField(max_digits=18, decimal_places=3, default=0)
+    commercial_value = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    total_execution_cost = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    buyer_contribution = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    other_funding = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    financing_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default="USD")
+    origination_path = models.CharField(max_length=30, default="Buyer originated")
+    legal_borrower = models.CharField(max_length=255, blank=True)
+    obligor = models.CharField(max_length=255, blank=True)
+    destination = models.CharField(max_length=255, blank=True)
+    grade = models.CharField(max_length=80, blank=True)
+    commercial_commitment = models.CharField(max_length=50, default="RFQ only")
+    commitment_reference = models.CharField(max_length=150, blank=True)
+    payment_terms = models.CharField(max_length=200, blank=True)
+    funding_date = models.DateField(null=True, blank=True)
+    execution_days = models.PositiveIntegerField(default=0)
+    risk = models.CharField(max_length=30, default="Low")
+    exception = models.CharField(max_length=255, blank=True)
+    status = models.CharField(max_length=30, choices=Status.choices, default=Status.OPPORTUNITY, db_index=True)
+    passport = models.JSONField(default=list, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="finance_transactions_originated")
+
+    @property
+    def financing_need(self):
+        return max(self.total_execution_cost - self.buyer_contribution - self.other_funding, Decimal("0.00"))
+
+
+class FinanceSectorEvent(TimeStampedModel):
+    source_event_id = models.CharField(max_length=160, unique=True)
+    sector = models.CharField(max_length=40)
+    occurred_at = models.DateTimeField()
+    actor_reference = models.CharField(max_length=120, blank=True)
+    evidence_reference = models.CharField(max_length=150, blank=True)
+    status = models.CharField(max_length=40)
+    payload = models.JSONField(default=dict, blank=True)
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.SET_NULL, null=True, blank=True, related_name="sector_events")
+
+
+class FinanceTransactionCost(TimeStampedModel):
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.CASCADE, related_name="costs")
+    sector = models.CharField(max_length=60)
+    provider = models.CharField(max_length=255)
+    description = models.TextField(blank=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=1)
+    unit_cost = models.DecimalField(max_digits=18, decimal_places=2)
+    currency = models.CharField(max_length=3, default="USD")
+    exchange_rate = models.DecimalField(max_digits=18, decimal_places=6, default=1)
+    quotation_reference = models.CharField(max_length=150, blank=True)
+    status = models.CharField(max_length=30, default="Proposed")
+    milestone = models.CharField(max_length=120, blank=True)
+    approved = models.BooleanField(default=False)
+
+    @property
+    def total_usd(self):
+        return self.quantity * self.unit_cost * self.exchange_rate
+
+
+class FinanceSupplyAllocation(TimeStampedModel):
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.CASCADE, related_name="supply_allocations")
+    miner_organisation = models.ForeignKey("organisations.Organisation", on_delete=models.PROTECT, related_name="finance_supply_allocations")
+    site_reference = models.CharField(max_length=120)
+    licensed = models.BooleanField(default=False)
+    capacity_tonnes = models.DecimalField(max_digits=18, decimal_places=3)
+    inventory_tonnes = models.DecimalField(max_digits=18, decimal_places=3)
+    allocated_tonnes = models.DecimalField(max_digits=18, decimal_places=3)
+
+
+class FinanceTransactionApplication(TimeStampedModel):
+    class Status(models.TextChoices):
+        UNDER_ASSESSMENT = "Under assessment", "Under assessment"
+        RETURNED = "Returned", "Returned"
+        REJECTED = "Rejected", "Rejected"
+        WITHDRAWN = "Withdrawn", "Withdrawn"
+        FURTHER_INFO = "Further information requested", "Further information requested"
+
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.PROTECT, related_name="institution_applications")
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.PROTECT, related_name="transaction_applications")
+    product = models.ForeignKey(FinanceProduct, on_delete=models.PROTECT, related_name="applications")
+    relationship_manager = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_relationship_applications")
+    analyst = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_analyst_applications")
+    deadline = models.DateField()
+    status = models.CharField(max_length=40, choices=Status.choices, default=Status.UNDER_ASSESSMENT, db_index=True)
+    interest_status = models.CharField(max_length=20, default="Interested")
+    decision = models.CharField(max_length=40, blank=True)
+    decision_reason = models.TextField(blank=True)
+    borrower_acceptance_reference = models.CharField(max_length=150, blank=True)
+    borrower_accepted_at = models.DateTimeField(null=True, blank=True)
+    conditions_reviewed = models.BooleanField(default=False)
+    conflicted_users = models.JSONField(default=list, blank=True)
+    security_status = models.CharField(max_length=20, default="Pending")
+    escrow_status = models.CharField(max_length=20, default="Pending")
+    security_notes = models.TextField(blank=True)
+    escrow_notes = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["transaction", "institution"], name="unique_finance_transaction_institution")]
+
+
+class FinanceAssessment(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        COMPLETE = "Complete", "Complete"
+        FURTHER_INFO = "Further information required", "Further information required"
+
+    application = models.ForeignKey(FinanceTransactionApplication, on_delete=models.CASCADE, related_name="assessments")
+    category = models.CharField(max_length=80)
+    finding = models.TextField(blank=True)
+    risk = models.CharField(max_length=20, default="Low")
+    status = models.CharField(max_length=40, choices=Status.choices, default=Status.PENDING)
+    evidence_reference = models.CharField(max_length=150, blank=True)
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_transaction_assessments")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["application", "category"], name="unique_finance_transaction_assessment")]
+
+
+class FinanceTransactionRequest(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        RESPONDED = "Responded", "Responded"
+        ACCEPTED = "Accepted", "Accepted"
+        REOPENED = "Reopened", "Reopened"
+
+    application = models.ForeignKey(FinanceTransactionApplication, on_delete=models.CASCADE, related_name="requests")
+    subject = models.CharField(max_length=200)
+    deadline = models.DateField(null=True, blank=True)
+    detail = models.TextField()
+    sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_transaction_requests_sent")
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_transaction_requests_received")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    response = models.TextField(blank=True)
+
+
+class FinanceOffer(TimeStampedModel):
+    class Status(models.TextChoices):
+        DRAFT = "Draft", "Draft"
+        INTERNAL_REVIEW = "Internal review", "Internal review"
+        NEGOTIATION = "Negotiation", "Negotiation"
+        COUNTEROFFER = "Counteroffer", "Counteroffer"
+        WITHDRAWN = "Withdrawn", "Withdrawn"
+        APPROVED = "Approved", "Approved"
+        REJECTED = "Rejected", "Rejected"
+
+    application = models.ForeignKey(FinanceTransactionApplication, on_delete=models.CASCADE, related_name="offers")
+    version = models.PositiveIntegerField()
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    tenor_days = models.PositiveIntegerField()
+    annual_pricing_percent = models.DecimalField(max_digits=8, decimal_places=4)
+    fee_percent = models.DecimalField(max_digits=8, decimal_places=4)
+    security = models.JSONField(default=list, blank=True)
+    covenants = models.JSONField(default=list, blank=True)
+    conditions_precedent = models.JSONField(default=list, blank=True)
+    valid_until = models.DateField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_offers_created")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["application", "version"], name="unique_finance_offer_version")]
+
+
+class FinanceCommitteeVote(TimeStampedModel):
+    offer = models.ForeignKey(FinanceOffer, on_delete=models.CASCADE, related_name="votes")
+    voter = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_committee_votes")
+    vote = models.CharField(max_length=10)
+    proposed_result = models.CharField(max_length=40)
+    reason = models.TextField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["offer", "voter"], name="unique_finance_offer_voter")]
+
+
+class FinanceFacility(TimeStampedModel):
+    class Status(models.TextChoices):
+        ACTIVE = "Active", "Active"
+        CLOSED = "Closed", "Closed"
+
+    application = models.OneToOneField(FinanceTransactionApplication, on_delete=models.PROTECT, related_name="facility")
+    offer = models.ForeignKey(FinanceOffer, on_delete=models.PROTECT, related_name="facilities")
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    maturity_date = models.DateField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE, db_index=True)
+    security_status = models.CharField(max_length=20, default="Pending")
+    escrow_status = models.CharField(max_length=20, default="Pending")
+    reserved_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+
+
+class FinanceDisbursement(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
+        APPROVED = "Approved", "Approved"
+        REJECTED = "Rejected", "Rejected"
+        RETURNED = "Returned", "Returned"
+        PAID = "Paid", "Paid"
+
+    facility = models.ForeignKey(FinanceFacility, on_delete=models.PROTECT, related_name="disbursements")
+    sector = models.CharField(max_length=60)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    beneficiary = models.CharField(max_length=255)
+    evidence_reference = models.CharField(max_length=150)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    maker = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_disbursements_made")
+    checker = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="finance_disbursements_checked")
+    approved_amount = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    notes = models.TextField(blank=True)
+
+
+class FinanceCollateral(TimeStampedModel):
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.CASCADE, related_name="collateral_records")
+    application = models.OneToOneField(FinanceTransactionApplication, on_delete=models.CASCADE, null=True, blank=True, related_name="collateral")
+    asset = models.CharField(max_length=255)
+    owner = models.CharField(max_length=255)
+    valuation = models.DecimalField(max_digits=18, decimal_places=2)
+    valuation_date = models.DateField()
+    security_status = models.CharField(max_length=20, default="Pending")
+    encumbrances = models.TextField(blank=True)
+
+
+class FinanceInsuranceCover(TimeStampedModel):
+    transaction = models.ForeignKey(FinanceTransaction, on_delete=models.CASCADE, related_name="insurance_cover_records")
+    application = models.OneToOneField(FinanceTransactionApplication, on_delete=models.CASCADE, null=True, blank=True, related_name="insurance_cover")
+    insurer = models.CharField(max_length=255)
+    policy = models.CharField(max_length=150)
+    coverage = models.DecimalField(max_digits=18, decimal_places=2)
+    expiry = models.DateField()
+    beneficiary = models.CharField(max_length=255)
+    exclusions = models.TextField(blank=True)
+    deductible = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    status = models.CharField(max_length=20, default="Pending")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="finance_insurance_covers_submitted")
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="finance_insurance_covers_reviewed")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_reason = models.TextField(blank=True)
+
+
+class FinanceSettlementRecord(TimeStampedModel):
+    class Kind(models.TextChoices):
+        BUYER_PROCEEDS = "Buyer proceeds", "Buyer proceeds"
+        PRINCIPAL = "Principal repayment", "Principal repayment"
+        CHARGES = "Charges", "Charges"
+        OTHER = "Other obligation", "Other obligation"
+
+    facility = models.ForeignKey(FinanceFacility, on_delete=models.PROTECT, related_name="settlement_records")
+    kind = models.CharField(max_length=30, choices=Kind.choices)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    reference = models.CharField(max_length=150)
+    contractual_basis = models.TextField(blank=True)
+    recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="finance_settlement_records")
+
+
+class FinanceAuditEvent(TimeStampedModel):
+    institution = models.ForeignKey(FinanceInstitution, on_delete=models.PROTECT, null=True, blank=True, related_name="audit_events")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="finance_audit_events")
+    role = models.CharField(max_length=80, blank=True)
+    action = models.CharField(max_length=100)
+    record_type = models.CharField(max_length=80)
+    record_id = models.CharField(max_length=64)
+    previous = models.JSONField(default=dict, blank=True)
+    new_value = models.JSONField(default=dict, blank=True)
+    reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class FinanceNotification(TimeStampedModel):
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="finance_notifications")
+    kind = models.CharField(max_length=80)
+    title = models.CharField(max_length=200)
+    detail = models.TextField(blank=True)
+    record_type = models.CharField(max_length=80, blank=True)
+    record_id = models.CharField(max_length=64, blank=True)
+    read_at = models.DateTimeField(null=True, blank=True)
+
+
 def invoice_reference():
     return f"INV-{timezone.now().year}-{secrets.token_hex(4).upper()}"
 
