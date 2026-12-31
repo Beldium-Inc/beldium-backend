@@ -400,6 +400,8 @@ class ManufacturingHubComplianceEventTests(TestCase):
             )
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data["status"], "delivered")
+        audit = ComplianceAuditEvent.objects.get(action="Manufacturing Hub event sent again")
+        self.assertEqual((audit.actor, audit.previous_status, audit.new_status), (self.actor, "failed", "delivered"))
         self.institution.refresh_from_db()
         hub_application.refresh_from_db()
         self.assertEqual(self.institution.eligibility, "Restricted")

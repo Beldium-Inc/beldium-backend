@@ -508,6 +508,10 @@ class IntegrationEventRetryView(APIView):
             event.save(update_fields=["delivery_status", "updated_at"])
         deliver_manufacturing_event(event.event_id, allow_exhausted=True)
         event.refresh_from_db()
+        audit_action(
+            request.user, "Manufacturing Hub event sent again", event.record_reference, "failed", event.delivery_status,
+            details={"event": str(event.event_id), "attempts": event.delivery_attempts},
+        )
         return Response({"id": str(event.event_id), "status": event.delivery_status, "attempts": event.delivery_attempts})
 
 
