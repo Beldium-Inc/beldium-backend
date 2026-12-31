@@ -60,15 +60,21 @@ def verify_signature(raw_body, signature):
     return bool(signature and hmac.compare_digest(signature, expected))
 
 
-def current_context(user):
-    context = HubContext.objects.filter(user=user).select_related(
-        "appointment__institution__organisation", "appointment__facility"
-    ).first()
-    if context and context.appointment.status == "Approved":
-        return context.appointment
-    appointments = HubAppointment.objects.filter(user=user, status="Approved").select_related(
-        "institution__organisation", "facility"
+def active_appointments(user):
+    """Approved appointments of someone who is still an active member of the institution."""
+    return HubAppointment.objects.filter(
+        user=user, status="Approved",
+        institution__organisation__memberships__user=user,
+        institution__organisation__memberships__is_active=True,
     )
+
+
+def current_context(user):
+    appointments = active_appointments(user).select_related("institution__organisation", "facility")
+    context = HubContext.objects.filter(user=user).first()
+    chosen = appointments.filter(pk=context.appointment_id).first() if context else None
+    if chosen:
+        return chosen
     if appointments.count() == 1:
         appointment = appointments.first()
         HubContext.objects.update_or_create(user=user, defaults={"appointment": appointment})
@@ -79,7 +85,7 @@ def current_context(user):
 
 
 def set_context(user, appointment_id):
-    appointment = HubAppointment.objects.filter(id=appointment_id, user=user, status="Approved").select_related("institution", "facility").first()
+    appointment = active_appointments(user).filter(id=appointment_id).select_related("institution", "facility").first()
     if not appointment:
         raise NotFound("You do not hold this approved manufacturing appointment.")
     HubContext.objects.update_or_create(user=user, defaults={"appointment": appointment})

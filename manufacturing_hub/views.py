@@ -29,7 +29,7 @@ from manufacturing_hub.models import (
 )
 from manufacturing_hub.services import (
     INSTITUTION_DOCUMENTS, INSTITUTION_STAGES, PROFESSIONAL_STAGES,
-    available_capacity, canonical_json, current_context, eligible,
+    active_appointments, available_capacity, canonical_json, current_context, eligible,
     facility_scope, integration_signature, lce, number, open_discrepancy,
     participation_flags, ready, record_action, require_participation,
     require_role, recovered_lce, set_context, settings_tab_allowed,
@@ -100,9 +100,7 @@ def required_professional_documents(role):
 
 
 def professional_audit(row, actor, action, previous="", new="", details=None):
-    appointment = HubAppointment.objects.filter(
-        institution=row.institution, user=actor, status="Approved",
-    ).first()
+    appointment = active_appointments(actor).filter(institution=row.institution).first()
     if appointment:
         return record_action(appointment, actor, action, row.reference, previous, new, details)
     return HubAuditEvent.objects.create(
@@ -126,7 +124,7 @@ class HubContextView(APIView):
         appointment = current_context(request.user)
         return Response({**context_payload(appointment), "appointments": [
             {"id": str(row.id), "role": row.role, "facility": row.facility.reference if row.facility_id else None, "institution": row.institution.organisation.name}
-            for row in HubAppointment.objects.filter(user=request.user, status="Approved").select_related("institution__organisation", "facility")
+            for row in active_appointments(request.user).select_related("institution__organisation", "facility")
         ]})
 
     def post(self, request):
@@ -438,7 +436,7 @@ class HubProfessionalApplicationView(APIView):
 
     def get(self, request):
         rows = ProfessionalApplication.objects.filter(user=request.user).select_related("user", "facility", "institution__organisation")
-        appointment = HubAppointment.objects.filter(user=request.user, status="Approved", role="Institutional Administrator").first()
+        appointment = active_appointments(request.user).filter(role="Institutional Administrator").first()
         if appointment:
             rows = ProfessionalApplication.objects.filter(institution=appointment.institution).select_related("user", "facility")
         return Response([professional_data(row) for row in rows])
@@ -545,6 +543,8 @@ class HubProfessionalApplicationView(APIView):
         reason = str(request.data.get("reason", "")).strip()
         if outcome not in {"Approved", "Declined", "Additional information required"} or not reason:
             raise ValidationError("Choose an appointment outcome and provide a reason.")
+        if outcome == "Approved" and appointment.institution.organisation.memberships.filter(user=row.user, is_active=False).exists():
+            raise ValidationError("This person's membership of the institution is suspended. Activate it before approving the appointment.")
         previous = row.status
         row.status, row.admin_approved_by, row.admin_approved_at = outcome, request.user, timezone.now()
         if outcome == "Additional information required":
@@ -567,6 +567,54 @@ class HubProfessionalApplicationView(APIView):
             HubContext.objects.update_or_create(user=row.user, defaults={"appointment": appointment_row})
         record_action(appointment, request.user, "Manufacturing Hub appointment decided", row.reference, previous, outcome, {"reason": reason, "role": row.role})
         return Response(professional_data(row))
+
+
+class HubAppointmentView(APIView):
+    """Let an institution's administrator see its appointments and end one."""
+    permission_classes = [IsAuthenticated]
+
+    @staticmethod
+    def serialize(row):
+        return {
+            "id": str(row.id), "user_id": str(row.user_id), "name": row.user.full_name, "email": row.user.email,
+            "role": row.role, "facility": row.facility.reference if row.facility_id else None,
+            "line": row.line_reference, "status": row.status, "approved_at": row.approved_at,
+        }
+
+    def get(self, request):
+        appointment = current_context(request.user)
+        require_role(appointment, {"Institutional Administrator"})
+        rows = appointment.institution.appointments.select_related("user", "facility").order_by("created_at")
+        return Response([self.serialize(row) for row in rows])
+
+    @transaction.atomic
+    def end(self, request, pk):
+        appointment = current_context(request.user)
+        require_role(appointment, {"Institutional Administrator"})
+        row = get_object_or_404(
+            HubAppointment.objects.select_for_update(of=("self",)).select_related("user", "facility"),
+            institution=appointment.institution, pk=pk,
+        )
+        reason = str(request.data.get("reason", "")).strip()
+        if not reason:
+            raise ValidationError({"reason": "Give the reason for ending this appointment."})
+        if row.user_id == request.user.id:
+            raise PermissionDenied("Another administrator must end your own appointment.")
+        if row.status != "Approved":
+            raise ValidationError("Only an approved appointment can be ended.")
+        # An organisation administrator can open the hub again by themselves, so
+        # ending this appointment alone would not take their access away.
+        if row.role == "Institutional Administrator" and appointment.institution.organisation.memberships.filter(
+            user=row.user, is_active=True, role__in=ADMIN_ROLES,
+        ).exists():
+            raise ValidationError("This person is still an administrator of the organisation. Change their membership first.")
+        row.status = "Ended"
+        row.save(update_fields=["status", "updated_at"])
+        record_action(
+            appointment, request.user, "Manufacturing Hub appointment ended", str(row.id),
+            "Approved", row.status, {"reason": reason, "role": row.role, "user": str(row.user_id)},
+        )
+        return Response(self.serialize(row))
 
 
 class HubFacilityView(APIView):

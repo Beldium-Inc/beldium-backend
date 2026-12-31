@@ -18,7 +18,7 @@ from manufacturing.models import (
 from manufacturing.services import audit_action, publish_hub_event
 from manufacturing.tasks import retry_integration_events
 from manufacturing_hub.models import (
-    HubAppointment, HubContext, HubDecision, HubFacility, HubJourney,
+    HubAppointment, HubAuditEvent, HubContext, HubDecision, HubFacility, HubJourney,
     ManufacturingInstitution, InstitutionApplication, ProfessionalApplication,
 )
 from manufacturing_hub.services import integration_signature
@@ -322,6 +322,9 @@ class ManufacturingHubSectionFourTests(TestCase):
         self.institution = ManufacturingInstitution.objects.create(
             organisation=self.organisation, confirmed_model="Dual participation",
         )
+        OrganisationMembership.objects.create(
+            organisation=self.organisation, user=self.user, role=MembershipRole.MEMBER, is_active=True,
+        )
         self.appointment = HubAppointment.objects.create(
             institution=self.institution, user=self.user, role="Managing Director", status="Approved",
         )
@@ -526,6 +529,9 @@ class ManufacturingHubSectionFourTests(TestCase):
 
     def test_approving_professional_application_preserves_owner_membership(self):
         admin = User.objects.create_user("hub-owner-approver@example.com", "Password-2026!")
+        OrganisationMembership.objects.create(
+            organisation=self.organisation, user=admin, role=MembershipRole.ADMIN, is_active=True,
+        )
         applicant = User.objects.create_user("existing-owner@example.com", "Password-2026!")
         OrganisationMembership.objects.create(
             organisation=self.organisation, user=applicant, role=MembershipRole.OWNER,
@@ -548,3 +554,152 @@ class ManufacturingHubSectionFourTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         membership = OrganisationMembership.objects.get(organisation=self.organisation, user=applicant)
         self.assertEqual(membership.role, MembershipRole.OWNER)
+
+
+class ManufacturingHubMembershipTests(TestCase):
+    """Hub access follows the person's membership of the institution."""
+
+    def setUp(self):
+        self.organisation, self.institution = self.make_institution("Membership Test Manufacturer")
+        self.admin, self.admin_appointment = self.appoint(
+            "membership-admin@example.com", "Institutional Administrator", MembershipRole.ADMIN,
+        )
+        self.member, self.member_appointment = self.appoint(
+            "membership-member@example.com", "Managing Director", MembershipRole.MEMBER,
+        )
+        self.context_url = "/api/v1/manufacturing/hub/context/"
+
+    def make_institution(self, name):
+        organisation = Organisation.objects.create(
+            name=name, organisation_type=OrganisationType.MANUFACTURING_INSTITUTION,
+        )
+        institution = ManufacturingInstitution.objects.create(
+            organisation=organisation, confirmed_model="Dual participation",
+        )
+        return organisation, institution
+
+    def appoint(self, email, role, membership_role, institution=None):
+        institution = institution or self.institution
+        user = User.objects.create_user(email, "Password-2026!")
+        OrganisationMembership.objects.create(
+            organisation=institution.organisation, user=user, role=membership_role, is_active=True,
+        )
+        appointment = HubAppointment.objects.create(
+            institution=institution, user=user, role=role, status="Approved",
+        )
+        HubContext.objects.create(user=user, appointment=appointment)
+        return user, appointment
+
+    def client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client
+
+    def end(self, user, appointment, reason="Left the institution."):
+        return self.client_for(user).post(
+            f"/api/v1/manufacturing/hub/appointments/{appointment.id}/end/", {"reason": reason}, format="json",
+        )
+
+    def test_suspended_member_loses_hub_access_until_activated(self):
+        client = self.client_for(self.member)
+        self.assertEqual(client.get(self.context_url).status_code, 200)
+        journey = HubJourney.objects.create(institution=self.institution, demand="10", dispatched="10")
+
+        membership = OrganisationMembership.objects.get(user=self.member)
+        membership.is_active = False
+        membership.save(update_fields=["is_active", "updated_at"])
+        self.assertEqual(client.get(self.context_url).status_code, 403)
+        chosen = client.post(self.context_url, {"appointment_id": str(self.member_appointment.id)}, format="json")
+        self.assertEqual(chosen.status_code, 404, chosen.data)
+        delivery = client.post(
+            f"/api/v1/manufacturing/hub/journeys/{journey.reference}/steps/",
+            {"step": "delivery", "quantity": "10"}, format="json",
+        )
+        self.assertEqual(delivery.status_code, 403, delivery.data)
+        journey.refresh_from_db()
+        self.assertFalse(journey.delivered)
+
+        membership.is_active = True
+        membership.save(update_fields=["is_active", "updated_at"])
+        self.assertEqual(client.get(self.context_url).status_code, 200)
+
+    def test_removed_administrator_cannot_read_the_institutions_applications(self):
+        ProfessionalApplication.objects.create(
+            institution=self.institution, user=self.member, role="Production Manager", status="Draft",
+        )
+        url = "/api/v1/manufacturing/hub/professionals/"
+        client = self.client_for(self.admin)
+        self.assertEqual(len(client.get(url).data), 1)
+        OrganisationMembership.objects.filter(user=self.admin).delete()
+        self.assertEqual(client.get(url).data, [])
+        self.assertEqual(client.get(self.context_url).status_code, 403)
+
+    def test_another_institution_is_still_open_after_leaving_one(self):
+        _, second = self.make_institution("Second Membership Manufacturer")
+        OrganisationMembership.objects.create(
+            organisation=second.organisation, user=self.member, role=MembershipRole.MEMBER, is_active=True,
+        )
+        kept = HubAppointment.objects.create(
+            institution=second, user=self.member, role="Plant Manager", status="Approved",
+        )
+        OrganisationMembership.objects.filter(user=self.member, organisation=self.organisation).delete()
+        response = self.client_for(self.member).get(self.context_url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["appointment_id"], str(kept.id))
+        self.assertEqual([row["id"] for row in response.data["appointments"]], [str(kept.id)])
+
+    def test_administrator_can_end_an_appointment(self):
+        listed = self.client_for(self.admin).get("/api/v1/manufacturing/hub/appointments/")
+        self.assertEqual(listed.status_code, 200, listed.data)
+        self.assertEqual(len(listed.data), 2)
+
+        self.assertEqual(self.end(self.admin, self.member_appointment, reason="").status_code, 400)
+        response = self.end(self.admin, self.member_appointment)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.member_appointment.refresh_from_db()
+        self.assertEqual(self.member_appointment.status, "Ended")
+        self.assertEqual(self.client_for(self.member).get(self.context_url).status_code, 403)
+        audit = HubAuditEvent.objects.get(action="Manufacturing Hub appointment ended")
+        self.assertEqual(audit.actor, self.admin)
+        self.assertEqual(audit.details["reason"], "Left the institution.")
+        self.assertEqual(self.end(self.admin, self.member_appointment).status_code, 400)
+
+    def test_only_an_administrator_of_the_same_institution_can_end_an_appointment(self):
+        self.assertEqual(self.end(self.member, self.admin_appointment).status_code, 403)
+        self.assertEqual(
+            self.client_for(self.member).get("/api/v1/manufacturing/hub/appointments/").status_code, 403,
+        )
+        _, other = self.make_institution("Other Membership Manufacturer")
+        outsider, _ = self.appoint(
+            "membership-outsider@example.com", "Institutional Administrator", MembershipRole.OWNER, other,
+        )
+        self.assertEqual(self.end(outsider, self.member_appointment).status_code, 404)
+        self.assertEqual(self.end(self.admin, self.admin_appointment).status_code, 403)
+        self.member_appointment.refresh_from_db()
+        self.assertEqual(self.member_appointment.status, "Approved")
+
+    def test_appointment_of_an_organisation_administrator_ends_only_after_the_membership_changes(self):
+        second, appointment = self.appoint(
+            "membership-second-admin@example.com", "Institutional Administrator", MembershipRole.ADMIN,
+        )
+        self.assertEqual(self.end(self.admin, appointment).status_code, 400)
+        OrganisationMembership.objects.filter(user=second).update(role=MembershipRole.MEMBER)
+        self.assertEqual(self.end(self.admin, appointment).status_code, 200)
+
+    def test_appointment_is_not_approved_for_a_suspended_member(self):
+        applicant = User.objects.create_user("membership-suspended@example.com", "Password-2026!")
+        OrganisationMembership.objects.create(
+            organisation=self.organisation, user=applicant, role=MembershipRole.MEMBER, is_active=False,
+        )
+        row = ProfessionalApplication.objects.create(
+            institution=self.institution, user=applicant, role="Production Manager",
+            status="Pending administrator approval",
+        )
+        response = self.client_for(self.admin).post(
+            f"/api/v1/manufacturing/hub/professionals/{row.id}/decision/",
+            {"outcome": "Approved", "reason": "Reviewed."}, format="json",
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "Pending administrator approval")
+        self.assertFalse(HubAppointment.objects.filter(user=applicant).exists())

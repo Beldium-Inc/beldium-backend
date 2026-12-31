@@ -1,7 +1,7 @@
 from django.urls import path
 
 from manufacturing_hub.views import (
-    HubAuditView, HubBidView, HubContextView, HubCostView, HubDraftRecordView,
+    HubAppointmentView, HubAuditView, HubBidView, HubContextView, HubCostView, HubDraftRecordView,
     HubDiscrepancyView, HubFacilityView, HubIntegrationEventOutboxView, HubIntegrationView,
     HubInvitationView, HubJourneyView, HubProfessionalApplicationView,
     HubRequirementView, InstitutionApplicationView,
@@ -21,6 +21,13 @@ class ProfessionalSubmitEndpoint(HubProfessionalApplicationView):
 class ProfessionalDecisionEndpoint(HubProfessionalApplicationView):
     def post(self, request, pk):
         return self.decide(request, pk)
+
+
+class AppointmentEndEndpoint(HubAppointmentView):
+    http_method_names = ["post", "options"]
+
+    def post(self, request, pk):
+        return self.end(request, pk)
 
 
 class InstitutionDocumentEndpoint(InstitutionApplicationView):
@@ -72,6 +79,8 @@ urlpatterns = [
     path("professionals/documents/", ProfessionalDocumentEndpoint.as_view(), name="manufacturing-hub-professional-documents"),
     path("professionals/submit/", ProfessionalSubmitEndpoint.as_view(), name="manufacturing-hub-professional-submit"),
     path("professionals/<uuid:pk>/decision/", ProfessionalDecisionEndpoint.as_view(), name="manufacturing-hub-professional-decision"),
+    path("appointments/", HubAppointmentView.as_view(), name="manufacturing-hub-appointments"),
+    path("appointments/<uuid:pk>/end/", AppointmentEndEndpoint.as_view(), name="manufacturing-hub-appointment-end"),
     path("facilities/", HubFacilityView.as_view(), name="manufacturing-hub-facilities"),
     path("journeys/", HubJourneyView.as_view(), name="manufacturing-hub-journeys"),
     path("journeys/<str:reference_value>/steps/", JourneyStepEndpoint.as_view(), name="manufacturing-hub-journey-step"),
