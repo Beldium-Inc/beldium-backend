@@ -361,3 +361,17 @@ class ManufacturingReviewFixTests(APITestCase):
         self.client.force_authenticate(other)
         response = self.client.post(url, payload, format="json")
         self.assertEqual(response.status_code, 200, response.data)
+
+    def test_professional_whose_approval_has_run_out_can_ask_for_renewal(self):
+        record = self.grant_role(self.applicant, "Corporate Verification Officer")
+        self.client.force_authenticate(self.applicant)
+        url = "/api/v1/manufacturing/compliance/professionals/me/renewal/"
+        still_valid = self.client.post(url, {}, format="json")
+        self.assertEqual(still_valid.status_code, 400, still_valid.data)
+
+        record.valid_until = timezone.localdate() - timedelta(days=1)
+        record.save(update_fields=["valid_until", "updated_at"])
+        response = self.client.post(url, {}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        audit = ComplianceAuditEvent.objects.get(action="Professional renewal requested")
+        self.assertEqual(audit.previous_status, "Expired")

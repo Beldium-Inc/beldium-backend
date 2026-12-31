@@ -428,7 +428,12 @@ class ProfessionalRenewalView(APIView):
     def post(self, request):
         latest = ProfessionalApplication.objects.filter(user=request.user).order_by("-created_at").first()
         pear = ProfessionalEligibilityRecord.objects.filter(user=request.user).select_related("application").order_by("-created_at", "-version").first()
-        if not latest or not pear or pear.status not in {"Expired", "Suspended"}:
+        # Nothing changes the status on the day an approval runs out, so read the date as well.
+        ran_out = bool(
+            pear and pear.status in {"Approved", "Conditionally approved"}
+            and pear.valid_until and pear.valid_until < timezone.localdate()
+        )
+        if not latest or not pear or not (ran_out or pear.status in {"Expired", "Suspended"}):
             raise ValidationError("Only an expired or suspended professional may request renewal.")
         if ProfessionalApplication.objects.filter(user=request.user, status__in=["Draft", "Pending assessment", "Awaiting independent approval", "Additional evidence required", "Entitlement required"]).exists():
             raise ValidationError("A manufacturing professional application is already in progress.")
@@ -438,7 +443,7 @@ class ProfessionalRenewalView(APIView):
             process_scope=pear.application.process_scope, material_scope=pear.application.material_scope,
             stages=pear.application.stages, current_stage=11, status="Additional evidence required",
         )
-        audit_action(request.user, "Professional renewal requested", application.reference, pear.status, application.status)
+        audit_action(request.user, "Professional renewal requested", application.reference, "Expired" if ran_out else pear.status, application.status)
         return Response({"id": str(application.id), "reference": application.reference, "status": application.status, "resume_stage": 12}, status=status.HTTP_201_CREATED)
 
 
