@@ -240,7 +240,7 @@ def record_action(appointment, actor, action, reference_value, previous="", new=
     event = None
     if outbound:
         event_id = uuid.uuid4()
-        key = f"{appointment.institution_id}:{reference_value}:{action}:{event_id}"
+        key = str(event_id)
         envelope = {
             "eventId": str(event_id), "schemaVersion": 1, "source": "manufacturing-hub",
             "record": str(reference_value), "institution": str(appointment.institution.organisation_id),
